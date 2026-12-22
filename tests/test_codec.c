@@ -1,186 +1,161 @@
-/**
- * test_codec.c - CRC16 与帧编解码/状态机测试
- */
 #include "test_framework.h"
-#include "synclink_crc.h"
 #include "synclink_codec.h"
+#include "synclink_crc.h"
 #include <string.h>
 
-/* ---- 捕获解析出的帧，供断言 ---- */
 typedef struct {
-    int      count;
-    uint8_t  type;
-    uint8_t  seq;
-    uint16_t len;
-    uint8_t  payload[SYNCLINK_RX_PAYLOAD_SIZE];
+    unsigned count;
+    synclink_frame_type_t type;
+    size_t len;
+    uint8_t body[SYNCLINK_RX_PAYLOAD_SIZE];
 } capture_t;
 
-static void on_frame(void *user, synclink_frame_type_t type, uint8_t seq,
-                     const uint8_t *payload, uint16_t len)
+static int capture(void *user, synclink_frame_type_t type, const uint8_t *body, size_t len)
 {
-    capture_t *c = (capture_t *)user;
+    capture_t *c = user;
     c->count++;
-    c->type = (uint8_t)type;
-    c->seq  = seq;
-    c->len  = len;
-    if (len > 0) {
-        memcpy(c->payload, payload, len);
-    }
+    c->type = type;
+    c->len = len;
+    memcpy(c->body, body, len);
+    return SYNCLINK_OK;
 }
 
-static void test_crc_vector(test_ctx_t *ctx)
+static void test_crc(test_ctx_t *ctx)
 {
-    /* CRC-16/CCITT-FALSE("123456789") == 0x29B1 */
     const uint8_t s[] = "123456789";
-    uint16_t crc = synclink_crc16(s, 9);
-    CHECK_EQ_INT(ctx, crc, 0x29B1);
-}
+    CHECK_EQ_INT(ctx, synclink_crc16(s, 9), 0x29B1);
+    CHECK_EQ_INT(ctx, synclink_crc16_update(synclink_crc16(s, 3), s + 3, 6), 0x29B1);
+    CHECK_EQ_INT(ctx, synclink_crc16(NULL, 0), 0xFFFF);
 
-static void test_encode_decode_roundtrip(test_ctx_t *ctx)
-{
-    uint8_t frame[64];
-    uint8_t payload[4] = { 0xDE, 0xAD, 0xBE, 0xEF };
-    capture_t cap;
-    synclink_decoder_t dec;
-    int n;
-
-    memset(&cap, 0, sizeof(cap));
-    synclink_decoder_init(&dec, on_frame, &cap);
-
-    n = synclink_encode_frame(frame, sizeof(frame), SYNCLINK_FRAME_DATA, 7, payload, 4);
-    CHECK(ctx, n == (int)(SYNCLINK_FRAME_OVERHEAD + 4));
-
-    synclink_decoder_feed(&dec, frame, (uint16_t)n);
-    CHECK_EQ_INT(ctx, cap.count, 1);
-    CHECK_EQ_INT(ctx, cap.type, SYNCLINK_FRAME_DATA);
-    CHECK_EQ_INT(ctx, cap.seq, 7);
-    CHECK_EQ_INT(ctx, cap.len, 4);
-    CHECK(ctx, memcmp(cap.payload, payload, 4) == 0);
-}
-
-static void test_empty_payload(test_ctx_t *ctx)
-{
-    uint8_t frame[16];
-    capture_t cap;
-    synclink_decoder_t dec;
-    int n;
-
-    memset(&cap, 0, sizeof(cap));
-    synclink_decoder_init(&dec, on_frame, &cap);
-
-    n = synclink_encode_frame(frame, sizeof(frame), SYNCLINK_FRAME_ACK, 0, NULL, 0);
-    CHECK_EQ_INT(ctx, n, (int)SYNCLINK_FRAME_OVERHEAD);
-    synclink_decoder_feed(&dec, frame, (uint16_t)n);
-    CHECK_EQ_INT(ctx, cap.count, 1);
-    CHECK_EQ_INT(ctx, cap.len, 0);
-}
-
-static void test_bad_crc_rejected(test_ctx_t *ctx)
-{
-    uint8_t frame[64];
-    uint8_t payload[3] = { 1, 2, 3 };
-    capture_t cap;
-    synclink_decoder_t dec;
-    int n;
-
-    memset(&cap, 0, sizeof(cap));
-    synclink_decoder_init(&dec, on_frame, &cap);
-
-    n = synclink_encode_frame(frame, sizeof(frame), SYNCLINK_FRAME_DATA, 1, payload, 3);
-    frame[6] ^= 0xFF; /* 破坏 payload，CRC 不再匹配 */
-    synclink_decoder_feed(&dec, frame, (uint16_t)n);
-    CHECK_EQ_INT(ctx, cap.count, 0); /* 坏帧不应回调 */
-}
-
-static void test_resync_after_garbage(test_ctx_t *ctx)
-{
-    uint8_t frame[64];
-    uint8_t garbage[5] = { 0x00, 0xAA, 0x11, 0xFF, 0x55 };
-    uint8_t payload[2] = { 0x42, 0x43 };
-    capture_t cap;
-    synclink_decoder_t dec;
-    int n;
-
-    memset(&cap, 0, sizeof(cap));
-    synclink_decoder_init(&dec, on_frame, &cap);
-
-    /* 先喂垃圾字节，再喂合法帧，应能重同步并解析出 1 帧 */
-    synclink_decoder_feed(&dec, garbage, sizeof(garbage));
-    n = synclink_encode_frame(frame, sizeof(frame), SYNCLINK_FRAME_DATA, 9, payload, 2);
-    synclink_decoder_feed(&dec, frame, (uint16_t)n);
-    CHECK_EQ_INT(ctx, cap.count, 1);
-    CHECK_EQ_INT(ctx, cap.seq, 9);
-    CHECK(ctx, memcmp(cap.payload, payload, 2) == 0);
-}
-
-static void test_byte_by_byte(test_ctx_t *ctx)
-{
-    uint8_t frame[64];
-    uint8_t payload[6] = { 1, 2, 3, 4, 5, 6 };
-    capture_t cap;
-    synclink_decoder_t dec;
-    int n, i;
-
-    memset(&cap, 0, sizeof(cap));
-    synclink_decoder_init(&dec, on_frame, &cap);
-
-    n = synclink_encode_frame(frame, sizeof(frame), SYNCLINK_FRAME_CMD, 3, payload, 6);
-    for (i = 0; i < n; i++) {
-        synclink_decoder_feed(&dec, &frame[i], 1); /* 逐字节喂入 */
+    uint16_t ref = 0xFFFF;
+    uint8_t bytes[256];
+    for (unsigned i = 0; i < sizeof(bytes); ++i) {
+        bytes[i] = (uint8_t)i;
+        ref ^= (uint16_t)(i << 8);
+        for (unsigned bit = 0; bit < 8; ++bit) {
+            ref = (uint16_t)(((unsigned)ref << 1) ^ ((ref & 0x8000u) ? 0x1021u : 0u));
+        }
     }
-    CHECK_EQ_INT(ctx, cap.count, 1);
-    CHECK_EQ_INT(ctx, cap.type, SYNCLINK_FRAME_CMD);
-    CHECK(ctx, memcmp(cap.payload, payload, 6) == 0);
+    CHECK_EQ_INT(ctx, synclink_crc16(bytes, sizeof(bytes)), ref);
 }
 
-static void test_two_frames_back_to_back(test_ctx_t *ctx)
+/* 由独立的 CRC/COBS 实现生成，避免只做自回环。 */
+static const uint8_t packet[] = {0, 6, 0x21, 1, 0x54, 0xb8, 0x0b, 1, 3, 0x2e, 0x7a, 0};
+static const uint8_t body[] = {1, 0x54, 0xb8, 0x0b, 0, 0};
+
+static void test_wire_vector(test_ctx_t *ctx)
 {
-    uint8_t buf[128];
-    uint8_t p1[1] = { 0xA1 };
-    uint8_t p2[2] = { 0xB1, 0xB2 };
-    capture_t cap;
-    synclink_decoder_t dec;
-    int n1, n2;
-
-    memset(&cap, 0, sizeof(cap));
-    synclink_decoder_init(&dec, on_frame, &cap);
-
-    n1 = synclink_encode_frame(buf, sizeof(buf), SYNCLINK_FRAME_DATA, 1, p1, 1);
-    n2 = synclink_encode_frame(&buf[n1], (uint16_t)(sizeof(buf) - n1),
-                               SYNCLINK_FRAME_DATA, 2, p2, 2);
-    synclink_decoder_feed(&dec, buf, (uint16_t)(n1 + n2));
-    CHECK_EQ_INT(ctx, cap.count, 2); /* 末帧 seq=2 */
-    CHECK_EQ_INT(ctx, cap.seq, 2);
+    uint8_t out[sizeof(packet)];
+    size_t len;
+    CHECK_EQ_INT(ctx, synclink_encode_frame(out, sizeof(out), SYNCLINK_FRAME_DATA,
+                                            body, sizeof(body), &len), SYNCLINK_OK);
+    CHECK_EQ_INT(ctx, len, sizeof(packet));
+    CHECK(ctx, memcmp(out, packet, sizeof(packet)) == 0);
+    for (size_t i = 0; i <= sizeof(packet); ++i) {
+        synclink_decoder_t dec = {0};
+        capture_t c = {0};
+        CHECK_EQ_INT(ctx, synclink_decoder_feed(&dec, packet, i, capture, &c), SYNCLINK_OK);
+        CHECK_EQ_INT(ctx, synclink_decoder_feed(&dec, packet + i, sizeof(packet) - i,
+                                                capture, &c), SYNCLINK_OK);
+        CHECK_EQ_INT(ctx, c.count, 1);
+        CHECK_EQ_INT(ctx, c.type, SYNCLINK_FRAME_DATA);
+        CHECK_EQ_INT(ctx, c.len, sizeof(body));
+        CHECK(ctx, memcmp(c.body, body, sizeof(body)) == 0);
+    }
 }
 
-static void test_encode_overflow(test_ctx_t *ctx)
+static void test_cobs_boundaries(test_ctx_t *ctx)
 {
-    uint8_t small[4];
-    uint8_t payload[10] = {0};
-    int n = synclink_encode_frame(small, sizeof(small), SYNCLINK_FRAME_DATA, 0, payload, 10);
-    CHECK(ctx, n == SYNCLINK_ERR_OVERFLOW);
+    uint8_t data[SYNCLINK_RX_PAYLOAD_SIZE];
+    uint8_t out[SYNCLINK_FRAME_SIZE(sizeof(data))];
+    for (size_t n = 0; n <= sizeof(data); ++n) {
+        for (unsigned pattern = 0; pattern < 3; ++pattern) {
+            for (size_t i = 0; i < n; ++i) {
+                data[i] = pattern == 2 ? (uint8_t)i : (uint8_t)pattern;
+            }
+            uint8_t *p = out + SYNCLINK_BODY_OFFSET(n);
+            memcpy(p, data, n);
+            size_t len = 0;
+            CHECK_EQ_INT(ctx, synclink_encode_frame(out, SYNCLINK_FRAME_SIZE(n),
+                                                    SYNCLINK_FRAME_CMD, p, n, &len), SYNCLINK_OK);
+            CHECK(ctx, len >= n + 6 && len <= SYNCLINK_FRAME_SIZE(n));
+            CHECK(ctx, !memchr(out + 1, 0, len - 2));
+            capture_t c = {0};
+            synclink_decoder_t dec = {0};
+            int rc = 0;
+            for (size_t i = 0; i < len; ++i) {
+                rc |= synclink_decoder_feed(&dec, out + i, 1, capture, &c);
+            }
+            CHECK_EQ_INT(ctx, rc, SYNCLINK_OK);
+            CHECK_EQ_INT(ctx, c.count, 1);
+            CHECK_EQ_INT(ctx, c.len, n);
+            CHECK(ctx, memcmp(c.body, data, n) == 0);
+        }
+    }
+}
+
+static void test_recovery(test_ctx_t *ctx)
+{
+    uint8_t stream[2 * sizeof(packet)];
+    capture_t c = {0};
+    synclink_decoder_t dec = {0};
+    memcpy(stream, packet, sizeof(packet));
+    memcpy(stream + sizeof(packet), packet, sizeof(packet));
+    stream[5] ^= 0x10;
+    CHECK_EQ_INT(ctx, synclink_decoder_feed(&dec, stream, sizeof(stream), capture, &c),
+                 SYNCLINK_ERR_CRC);
+    CHECK_EQ_INT(ctx, c.count, 1);
+    stream[1] = 0xff;
+    CHECK_EQ_INT(ctx, synclink_decoder_feed(&dec, stream, sizeof(stream), capture, &c),
+                 SYNCLINK_ERR_FRAME);
+    CHECK_EQ_INT(ctx, c.count, 2);
+
+    const uint8_t bad_type[] = {0,4,0x11,0xe0,0xe3,0};
+    const uint8_t too_short[] = {0,1,0};
+    CHECK_EQ_INT(ctx, synclink_decoder_feed(&dec, bad_type, sizeof(bad_type), capture, &c),
+                 SYNCLINK_ERR_TYPE);
+    CHECK_EQ_INT(ctx, synclink_decoder_feed(&dec, too_short, sizeof(too_short), capture, &c),
+                 SYNCLINK_ERR_FRAME);
+    uint8_t noise[sizeof(dec.buffer) + 1];
+    memset(noise, 1, sizeof(noise));
+    /* 编码块不超长，但解码出的正文超出 RX 上限。 */
+    noise[sizeof(dec.buffer)] = 0;
+    CHECK_EQ_INT(ctx, synclink_decoder_feed(&dec, noise, sizeof(noise), capture, &c),
+                 SYNCLINK_ERR_OVERFLOW);
+    noise[sizeof(dec.buffer)] = 1;
+    CHECK_EQ_INT(ctx, synclink_decoder_feed(&dec, noise, sizeof(noise), capture, &c),
+                 SYNCLINK_ERR_OVERFLOW);
+    CHECK_EQ_INT(ctx, synclink_decoder_feed(&dec, packet, sizeof(packet), capture, &c), 0);
+    CHECK_EQ_INT(ctx, c.count, 3);
+    for (size_t i = 1; i < sizeof(packet) - 1; ++i) {
+        synclink_decoder_reset(&dec);
+        synclink_decoder_feed(&dec, packet, i, capture, &c);
+        synclink_decoder_feed(&dec, packet, sizeof(packet), capture, &c);
+        CHECK_EQ_INT(ctx, c.count, i + 3);
+    }
+}
+
+static void test_invalid_args(test_ctx_t *ctx)
+{
+    uint8_t out[12] = {0};
+    size_t n;
+    CHECK_EQ_INT(ctx, synclink_encode_frame(out, sizeof(out), SYNCLINK_FRAME_DATA, NULL, 1, &n),
+                 SYNCLINK_ERR_ARGUMENT);
+    CHECK_EQ_INT(ctx, synclink_encode_frame(out, sizeof(out), SYNCLINK_FRAME_DATA, body,
+                                            SIZE_MAX, &n), SYNCLINK_ERR_OVERFLOW);
+    CHECK_EQ_INT(ctx, synclink_encode_frame(out, sizeof(out) - 1, SYNCLINK_FRAME_DATA, body,
+                                            sizeof(body), &n), SYNCLINK_ERR_OVERFLOW);
+    CHECK_EQ_INT(ctx, synclink_encode_frame(out, sizeof(out), (synclink_frame_type_t)0x11,
+                                            NULL, 0, &n), SYNCLINK_ERR_TYPE);
+    CHECK_EQ_INT(ctx, synclink_decoder_feed(NULL, NULL, 0, NULL, NULL), SYNCLINK_ERR_ARGUMENT);
 }
 
 void run_codec_tests(test_ctx_t *ctx);
 void run_codec_tests(test_ctx_t *ctx)
 {
-    RUN_TEST(ctx, test_crc_vector);
-    RUN_TEST(ctx, test_encode_decode_roundtrip);
-    RUN_TEST(ctx, test_empty_payload);
-    RUN_TEST(ctx, test_bad_crc_rejected);
-    RUN_TEST(ctx, test_resync_after_garbage);
-    RUN_TEST(ctx, test_byte_by_byte);
-    RUN_TEST(ctx, test_two_frames_back_to_back);
-    RUN_TEST(ctx, test_encode_overflow);
+    RUN_TEST(ctx, test_crc);
+    RUN_TEST(ctx, test_wire_vector);
+    RUN_TEST(ctx, test_cobs_boundaries);
+    RUN_TEST(ctx, test_recovery);
+    RUN_TEST(ctx, test_invalid_args);
 }
-
-#ifdef CODEC_TEST_STANDALONE
-int main(void)
-{
-    test_ctx_t ctx;
-    TEST_BEGIN(&ctx);
-    run_codec_tests(&ctx);
-    printf("\ncodec: %d checks, %d failures\n", ctx.checks, ctx.failures);
-    return ctx.failures == 0 ? 0 : 1;
-}
-#endif

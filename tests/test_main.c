@@ -5,6 +5,7 @@
 
 void run_codec_tests(test_ctx_t *ctx);
 void run_synclink_tests(test_ctx_t *ctx);
+void run_command_tests(test_ctx_t *ctx);
 
 int main(void)
 {
@@ -13,6 +14,8 @@ int main(void)
 
     printf("=== codec tests ===\n");
     run_codec_tests(&ctx);
+    printf("\n=== command tests ===\n");
+    run_command_tests(&ctx);
     printf("\n=== synclink tests ===\n");
     run_synclink_tests(&ctx);
 

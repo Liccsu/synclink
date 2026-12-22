@@ -1,11 +1,4 @@
-/**
- * test_framework.h - 极简单元测试断言宏（纯 C，无外部依赖）
- *
- * 用法:
- *   static int g_fail;   // 每个测试文件定义计数
- *   TEST(name) { ... CHECK(cond); CHECK_EQ(a, b); }
- *   在 main 中调用各测试函数并汇总。
- */
+/* 纯 C 测试断言。测试函数接收 test_ctx_t *，由 RUN_TEST 运行并汇总。 */
 #ifndef TEST_FRAMEWORK_H
 #define TEST_FRAMEWORK_H
 

@@ -1,399 +1,243 @@
-/**
- * test_synclink.c - 同步层端到端测试
- *
- * 用内存管道把两个 synclink 实例互连：A.write 入 link_a2b，B.write 入 link_b2a。
- * pump() 把管道里的字节喂给对端 feed。可按概率丢帧来测试重传。
- */
-#include "test_framework.h"
-#include "synclink.h"
-#include <string.h>
+#include "fixture.h"
 
-/* ---- 内存管道：单向字节队列，按帧边界记录以便整帧丢弃 ---- */
-#define PIPE_CAP 2048
-typedef struct {
-    uint8_t  buf[PIPE_CAP];
-    uint16_t head;
-    uint16_t tail;
-    int      drop_next; /* >0 时丢弃接下来这么多次 write（整帧） */
-} pipe_t;
-
-static void pipe_reset(pipe_t *p) { p->head = 0; p->tail = 0; p->drop_next = 0; }
-
-static uint16_t pipe_write(pipe_t *p, const uint8_t *data, uint16_t len)
+static void test_config(test_ctx_t *ctx)
 {
-    uint16_t i;
-    if (p->drop_next > 0) {
-        p->drop_next--;
-        return len; /* 假装发送成功，实则丢弃整帧（模拟链路丢包） */
-    }
-    for (i = 0; i < len; i++) {
-        p->buf[p->tail++ % PIPE_CAP] = data[i];
-    }
-    return len;
-}
-
-/* ---- 全局时钟（测试可推进） ---- */
-static uint32_t g_now_ms;
-
-/* 两条管道 + 两端节点 */
-static pipe_t g_a2b, g_b2a;
-
-static uint16_t a_write(void *ctx, const uint8_t *d, uint16_t n) { (void)ctx; return pipe_write(&g_a2b, d, n); }
-static uint16_t b_write(void *ctx, const uint8_t *d, uint16_t n) { (void)ctx; return pipe_write(&g_b2a, d, n); }
-static uint32_t now_ms(void *ctx) { (void)ctx; return g_now_ms; }
-
-/* 把管道中所有字节喂给目标实例 */
-static void pump(pipe_t *p, synclink_t *dst)
-{
-    while (p->head != p->tail) {
-        uint8_t b = p->buf[p->head++ % PIPE_CAP];
-        synclink_feed(dst, &b, 1);
+    synclink_t sl;
+    uint32_t value = 0;
+    synclink_field_t fields[] = {
+        SYNCLINK_FIELD(255, SYNCLINK_U32, value, SYNCLINK_SUBSCRIBE),
+        SYNCLINK_FIELD(255, SYNCLINK_U32, value, SYNCLINK_SUBSCRIBE)
+    };
+    synclink_config_t cfg = { .fields = fields, .field_count = 2 };
+    CHECK_EQ_INT(ctx, synclink_init(NULL, &cfg), SYNCLINK_ERR_ARGUMENT);
+    CHECK_EQ_INT(ctx, synclink_init(&sl, NULL), SYNCLINK_ERR_ARGUMENT);
+    CHECK_EQ_INT(ctx, synclink_init(&sl, &cfg), SYNCLINK_ERR_DUP_ID);
+    cfg.field_count = 1;
+    CHECK_EQ_INT(ctx, synclink_init(&sl, &cfg), SYNCLINK_OK);
+    CHECK_EQ_INT(ctx, synclink_send_field(&sl, 255), SYNCLINK_ERR_ACCESS);
+    CHECK_EQ_INT(ctx, synclink_feed(&sl, NULL, 0), SYNCLINK_OK);
+    CHECK_EQ_INT(ctx, synclink_feed(&sl, NULL, 1), SYNCLINK_ERR_ARGUMENT);
+    CHECK_EQ_INT(ctx, synclink_feed(NULL, NULL, 0), SYNCLINK_ERR_ARGUMENT);
+    CHECK_EQ_INT(ctx, synclink_send_all(NULL), SYNCLINK_ERR_ARGUMENT);
+    CHECK_EQ_INT(ctx, synclink_send_field(NULL, 0), SYNCLINK_ERR_ARGUMENT);
+    CHECK_EQ_INT(ctx, synclink_send_fields(&sl, NULL, 1), SYNCLINK_ERR_ARGUMENT);
+    fields[0].type = 255;
+    CHECK_EQ_INT(ctx, synclink_init(&sl, &cfg), SYNCLINK_ERR_TYPE);
+    fields[0].type = SYNCLINK_U64;
+    CHECK_EQ_INT(ctx, synclink_init(&sl, &cfg), SYNCLINK_ERR_TYPE);
+    fields[0].type = SYNCLINK_U32;
+    fields[0].access = 0;
+    CHECK_EQ_INT(ctx, synclink_init(&sl, &cfg), SYNCLINK_ERR_ARGUMENT);
+    fields[0].access = SYNCLINK_PUBLISH;
+    CHECK_EQ_INT(ctx, synclink_init(&sl, &cfg), SYNCLINK_ERR_ARGUMENT);
+    cfg.write = capture_write;
+    fields[0].ptr = NULL;
+    CHECK_EQ_INT(ctx, synclink_init(&sl, &cfg), SYNCLINK_ERR_ARGUMENT);
+    fields[0].ptr = &value;
+    fields[0].type = SYNCLINK_STRING;
+    fields[0].size = 0;
+    CHECK_EQ_INT(ctx, synclink_init(&sl, &cfg), SYNCLINK_ERR_RANGE);
+    fields[0].size = SYNCLINK_MAX_VALUE_SIZE + 2;
+    CHECK_EQ_INT(ctx, synclink_init(&sl, &cfg), SYNCLINK_ERR_RANGE);
+    cfg.field_count = 257;
+    CHECK_EQ_INT(ctx, synclink_init(&sl, &cfg), SYNCLINK_ERR_ARGUMENT);
+    for (int error = SYNCLINK_ERR_BUSY; error <= SYNCLINK_OK; ++error) {
+        CHECK(ctx, strcmp(synclink_strerror(error), synclink_strerror(1)) != 0);
     }
 }
 
-/* ---- 测试 1: 各类型字段从 A 同步到 B 的镜像 ---- */
-
-/* A 端（发送方）源数据 */
 typedef struct {
-    uint8_t  u8;
-    int16_t  i16;
+    uint8_t u8;
+    int8_t i8;
+    uint16_t u16;
+    int16_t i16;
     uint32_t u32;
-    int64_t  i64;
-    float    f32;
-    double   f64;
-    uint8_t  flag;
-    char     name[32];
-} src_data_t;
+    int32_t i32;
+    uint64_t u64;
+    int64_t i64;
+    float f32;
+    double f64;
+    uint8_t flag;
+    char name[24];
+    uint8_t bytes[15];
+} values_t;
 
-/* B 端（接收方）镜像 */
+#define TABLE(v, access) { \
+    SYNCLINK_FIELD(0, SYNCLINK_U8, (v).u8, access), \
+    SYNCLINK_FIELD(99, SYNCLINK_I8, (v).i8, access), \
+    SYNCLINK_FIELD(14, SYNCLINK_U16, (v).u16, access), \
+    SYNCLINK_FIELD(28, SYNCLINK_I16, (v).i16, access), \
+    SYNCLINK_FIELD(1, SYNCLINK_U32, (v).u32, access), \
+    SYNCLINK_FIELD(9, SYNCLINK_I32, (v).i32, access), \
+    SYNCLINK_FIELD(7, SYNCLINK_U64, (v).u64, access), \
+    SYNCLINK_FIELD(10, SYNCLINK_I64, (v).i64, access), \
+    SYNCLINK_FIELD(2, SYNCLINK_F32, (v).f32, access), \
+    SYNCLINK_FIELD(5, SYNCLINK_F64, (v).f64, access), \
+    SYNCLINK_FIELD(6, SYNCLINK_BOOL, (v).flag, access), \
+    SYNCLINK_FIELD(22, SYNCLINK_STRING, (v).name, access), \
+    SYNCLINK_FIELD(255, SYNCLINK_BYTES, (v).bytes, access) \
+}
+
+static void test_fields(test_ctx_t *ctx)
+{
+    synclink_t a, b;
+    port_t port = {0};
+    values_t v = {200, -123, 65535, -32768, 3000, INT32_MIN, UINT64_MAX, INT64_MIN,
+                  23.5f, -0.125, 1, "hello from synclink", {0, 0xff, 0, 0x80}};
+    values_t m = {0};
+    const synclink_field_t tx[] = TABLE(v, SYNCLINK_PUBLISH);
+    const synclink_field_t rx[] = TABLE(m, SYNCLINK_SUBSCRIBE);
+    synclink_config_t cfg = {.write = capture_write, .user = &port, .fields = tx,
+                             .field_count = SYNCLINK_COUNT_OF(tx)};
+    CHECK_EQ_INT(ctx, synclink_init(&a, &cfg), 0);
+    cfg.fields = rx;
+    cfg.write = NULL;
+    cfg.on_update = on_update;
+    CHECK_EQ_INT(ctx, synclink_init(&b, &cfg), 0);
+    const uint8_t ids[] = {1, 2};
+    const uint8_t golden[] = {0,6,0x21,1,0x54,0xb8,0x0b,1,3,2,0x94,1,5,0xbc,0x41,0xcb,0x23,0};
+    CHECK_EQ_INT(ctx, synclink_send_fields(&a, ids, 2), 0);
+    CHECK_EQ_INT(ctx, port.sent.len, sizeof(golden));
+    CHECK(ctx, !memcmp(port.sent.data, golden, sizeof(golden)));
+    CHECK_EQ_INT(ctx, deliver(&b, &port.sent), 0);
+    CHECK(ctx, m.u32 == v.u32 && m.f32 == v.f32 && m.u8 == 0);
+    CHECK_EQ_INT(ctx, port.updates, 2);
+    CHECK_EQ_INT(ctx, synclink_send_all(&a), 0);
+    CHECK_EQ_INT(ctx, deliver(&b, &port.sent), 0);
+    CHECK_EQ_INT(ctx, port.updates, 2 + SYNCLINK_COUNT_OF(tx));
+    CHECK(ctx, m.u8 == v.u8 && m.i8 == v.i8 && m.u16 == v.u16 && m.i16 == v.i16);
+    CHECK(ctx, m.u32 == v.u32 && m.i32 == v.i32 && m.u64 == v.u64 && m.i64 == v.i64);
+    CHECK(ctx, m.f32 == v.f32 && m.f64 == v.f64 && m.flag == v.flag);
+    CHECK(ctx, !strcmp(m.name, v.name) && !memcmp(m.bytes, v.bytes, sizeof(v.bytes)));
+    v.name[0] = 0;
+    CHECK_EQ_INT(ctx, synclink_send_field(&a, 22), 0);
+    CHECK_EQ_INT(ctx, deliver(&b, &port.sent), 0);
+    CHECK_EQ_INT(ctx, m.name[0], 0);
+
+    const uint8_t duplicate[] = {1,1};
+    CHECK_EQ_INT(ctx, synclink_send_fields(&a, duplicate, 2), SYNCLINK_ERR_DUP_ID);
+    CHECK_EQ_INT(ctx, synclink_send_field(&a, 17), SYNCLINK_ERR_NOT_FOUND);
+    memset(v.name, 'x', sizeof(v.name));
+    CHECK_EQ_INT(ctx, synclink_send_all(&a), SYNCLINK_ERR_RANGE);
+    v.flag = 2;
+    CHECK_EQ_INT(ctx, synclink_send_field(&a, 6), SYNCLINK_ERR_RANGE);
+    CHECK_EQ_INT(ctx, port.writes, 3);
+    port.short_write = true;
+    CHECK_EQ_INT(ctx, synclink_send_field(&a, 0), SYNCLINK_ERR_TX);
+}
+
+static void test_invalid_data(test_ctx_t *ctx)
+{
+    synclink_t sl;
+    port_t port = {0};
+    uint8_t flag = 0, plain = 0;
+    uint32_t value = 7;
+    char name[3] = "ok";
+    const synclink_field_t rx[] = {
+        SYNCLINK_FIELD(1, SYNCLINK_BOOL, flag, SYNCLINK_SUBSCRIBE),
+        SYNCLINK_FIELD(2, SYNCLINK_U32, value, SYNCLINK_SUBSCRIBE),
+        SYNCLINK_FIELD(3, SYNCLINK_STRING, name, SYNCLINK_SUBSCRIBE),
+        SYNCLINK_FIELD(4, SYNCLINK_U8, plain, SYNCLINK_PUBLISH)
+    };
+    synclink_config_t cfg = {.write = capture_write, .user = &port, .fields = rx,
+                             .field_count = SYNCLINK_COUNT_OF(rx), .on_update = on_update};
+    CHECK_EQ_INT(ctx, synclink_init(&sl, &cfg), 0);
+    const struct { uint8_t len; int error; uint8_t body[12]; } cases[] = {
+        {4, SYNCLINK_ERR_FRAME, {1, 0xb1, 1, 2}},
+        {6, SYNCLINK_ERR_FRAME, {1, 0xb1, 1, 2, 0x54, 0}},
+        {5, SYNCLINK_ERR_TYPE, {1, 0xb1, 1, 2, 0x50}},
+        {6, SYNCLINK_ERR_TYPE, {1, 0xb1, 1, 2, 0x51, 9}},
+        {8, SYNCLINK_ERR_RANGE, {1, 0xb1, 1, 3, 0xc3, 'a', 'b', 'c'}},
+        {4, SYNCLINK_ERR_RANGE, {3, 0xc2, 'a', 0}},
+        {3, SYNCLINK_ERR_RANGE, {1, 0xb1, 2}},
+        {2, SYNCLINK_ERR_FRAME, {3, 0xcf}},
+        {3, SYNCLINK_ERR_FRAME, {3, 0xcf, 255}},
+        {4, SYNCLINK_ERR_FRAME, {3, 0xcf, 1, 'a'}},
+        {6, SYNCLINK_ERR_DUP_ID, {1, 0xb1, 1, 1, 0xb1, 0}},
+        {3, SYNCLINK_ERR_TYPE, {1, 0x11, 1}}
+    };
+    for (size_t i = 0; i < SYNCLINK_COUNT_OF(cases); ++i) {
+        CHECK_EQ_INT(ctx, inject(&sl, SYNCLINK_FRAME_DATA, cases[i].body, cases[i].len),
+                     cases[i].error);
+        CHECK(ctx, !flag && value == 7 && !strcmp(name, "ok") && !port.updates);
+    }
+    const uint8_t extras[] = {99, 0xe1, 42, 4, 0x11, 99, 1, 0xb1, 1};
+    CHECK_EQ_INT(ctx, inject(&sl, SYNCLINK_FRAME_DATA, extras, sizeof(extras)), 0);
+    CHECK(ctx, flag && !plain && port.updates == 1);
+    CHECK_EQ_INT(ctx, inject(&sl, SYNCLINK_FRAME_DATA, NULL, 0), 0);
+    CHECK_EQ_INT(ctx, port.updates, 1);
+}
+
+static void test_capacity(test_ctx_t *ctx)
+{
+    synclink_t sl;
+    port_t port = {0};
+    uint8_t values[256] = {0};
+    synclink_field_t fields[256];
+    for (size_t i = 0; i < 256; ++i) {
+        fields[i] = (synclink_field_t)SYNCLINK_FIELD((uint8_t)i, SYNCLINK_U8, values[i],
+                                                     SYNCLINK_PUBLISH);
+    }
+    synclink_config_t cfg = {.write = capture_write, .user = &port, .fields = fields,
+                             .field_count = 256};
+    CHECK_EQ_INT(ctx, synclink_init(&sl, &cfg), 0);
+    CHECK_EQ_INT(ctx, synclink_send_all(&sl), SYNCLINK_ERR_OVERFLOW);
+    CHECK_EQ_INT(ctx, port.writes, 0);
+    CHECK_EQ_INT(ctx, synclink_send_field(&sl, 255), 0);
+    CHECK_EQ_INT(ctx, port.writes, 1);
+}
+
 typedef struct {
-    uint8_t  u8;
-    int16_t  i16;
-    uint32_t u32;
-    int64_t  i64;
-    float    f32;
-    double   f64;
-    uint8_t  flag;
-    char     name[32];
-} mirror_data_t;
+    synclink_t link;
+    uint8_t a, b;
+    uint8_t order[2];
+    unsigned calls;
+    int feed_rc, poll_rc;
+    bool consistent;
+} observer_t;
 
-enum {
-    F_U8 = 1, F_I16, F_U32, F_I64, F_F32, F_F64, F_FLAG, F_NAME
-};
-
-static void register_all(synclink_t *sl, void *base, int is_mirror)
+static void observe(void *user, uint8_t id)
 {
-    if (is_mirror) {
-        mirror_data_t *m = (mirror_data_t *)base;
-        synclink_register_field(sl, F_U8,   SYNCLINK_DT_U8,     &m->u8,  0);
-        synclink_register_field(sl, F_I16,  SYNCLINK_DT_I16,    &m->i16, 0);
-        synclink_register_field(sl, F_U32,  SYNCLINK_DT_U32,    &m->u32, 0);
-        synclink_register_field(sl, F_I64,  SYNCLINK_DT_I64,    &m->i64, 0);
-        synclink_register_field(sl, F_F32,  SYNCLINK_DT_F32,    &m->f32, 0);
-        synclink_register_field(sl, F_F64,  SYNCLINK_DT_F64,    &m->f64, 0);
-        synclink_register_field(sl, F_FLAG, SYNCLINK_DT_BOOL,   &m->flag,0);
-        synclink_register_field(sl, F_NAME, SYNCLINK_DT_STRING, m->name, sizeof(m->name));
-    } else {
-        src_data_t *s = (src_data_t *)base;
-        synclink_register_field(sl, F_U8,   SYNCLINK_DT_U8,     &s->u8,  0);
-        synclink_register_field(sl, F_I16,  SYNCLINK_DT_I16,    &s->i16, 0);
-        synclink_register_field(sl, F_U32,  SYNCLINK_DT_U32,    &s->u32, 0);
-        synclink_register_field(sl, F_I64,  SYNCLINK_DT_I64,    &s->i64, 0);
-        synclink_register_field(sl, F_F32,  SYNCLINK_DT_F32,    &s->f32, 0);
-        synclink_register_field(sl, F_F64,  SYNCLINK_DT_F64,    &s->f64, 0);
-        synclink_register_field(sl, F_FLAG, SYNCLINK_DT_BOOL,   &s->flag,0);
-        synclink_register_field(sl, F_NAME, SYNCLINK_DT_STRING, s->name, sizeof(s->name));
+    observer_t *o = user;
+    if (o->calls < 2) {
+        o->order[o->calls] = id;
     }
-}
-
-static void test_send_all_roundtrip(test_ctx_t *ctx)
-{
-    synclink_t a, b;
-    synclink_transport_t ta = { a_write, now_ms, NULL };
-    synclink_transport_t tb = { b_write, now_ms, NULL };
-    src_data_t src;
-    mirror_data_t mir;
-
-    pipe_reset(&g_a2b); pipe_reset(&g_b2a); g_now_ms = 0;
-    memset(&src, 0, sizeof(src));
-    memset(&mir, 0, sizeof(mir));
-
-    synclink_init(&a, NULL, &ta);
-    synclink_init(&b, NULL, &tb);
-    register_all(&a, &src, 0);
-    register_all(&b, &mir, 1);
-
-    src.u8 = 200; src.i16 = -1234; src.u32 = 0xDEADBEEF;
-    src.i64 = -1234567890123LL; src.f32 = 3.14159f; src.f64 = 2.718281828;
-    src.flag = 1; strcpy(src.name, "centrifuge-01");
-
-    CHECK_EQ_INT(ctx, synclink_send_all(&a), SYNCLINK_OK);
-    pump(&g_a2b, &b);
-
-    CHECK_EQ_INT(ctx, mir.u8, 200);
-    CHECK_EQ_INT(ctx, mir.i16, -1234);
-    CHECK(ctx, mir.u32 == 0xDEADBEEF);
-    CHECK(ctx, mir.i64 == -1234567890123LL);
-    CHECK(ctx, mir.f32 == 3.14159f);
-    CHECK(ctx, mir.f64 == 2.718281828);
-    CHECK_EQ_INT(ctx, mir.flag, 1);
-    CHECK(ctx, strcmp(mir.name, "centrifuge-01") == 0);
-}
-
-static void test_send_single_field(test_ctx_t *ctx)
-{
-    synclink_t a, b;
-    synclink_transport_t ta = { a_write, now_ms, NULL };
-    synclink_transport_t tb = { b_write, now_ms, NULL };
-    src_data_t src;
-    mirror_data_t mir;
-
-    pipe_reset(&g_a2b); pipe_reset(&g_b2a); g_now_ms = 0;
-    memset(&src, 0, sizeof(src));
-    memset(&mir, 0, sizeof(mir));
-    synclink_init(&a, NULL, &ta);
-    synclink_init(&b, NULL, &tb);
-    register_all(&a, &src, 0);
-    register_all(&b, &mir, 1);
-
-    src.u32 = 42;
-    CHECK_EQ_INT(ctx, synclink_send_field(&a, F_U32), SYNCLINK_OK);
-    pump(&g_a2b, &b);
-    CHECK_EQ_INT(ctx, mir.u32, 42);
-    CHECK_EQ_INT(ctx, mir.u8, 0); /* 其它字段未动 */
-}
-
-/* ---- 命令 ACK / 重传测试 ---- */
-
-/* 接收端可被设置的字段 */
-static uint32_t g_dev_speed;        /* 可写字段：转速设定值 */
-static int      g_reject_next;      /* 置 1 时下次命令被回调拒绝 */
-
-static synclink_ack_status_t b_on_command(synclink_t *sl, uint8_t id,
-                                          synclink_dtype_t dtype,
-                                          const uint8_t *value, uint8_t len)
-{
-    (void)sl; (void)id; (void)dtype; (void)value; (void)len;
-    if (g_reject_next) {
-        g_reject_next = 0;
-        return SYNCLINK_ACK_REJECTED;
+    if (!o->calls) {
+        o->consistent = o->a == 5 && o->b == 7;
+        const uint8_t byte = 0;
+        o->feed_rc = synclink_feed(&o->link, &byte, 1);
+        o->poll_rc = synclink_poll(&o->link);
     }
-    return SYNCLINK_ACK_OK;
+    ++o->calls;
 }
 
-/* 发送端 ACK 捕获 */
-static int     g_ack_count;
-static uint8_t g_ack_seq;
-static uint8_t g_ack_status;
-static int     g_fail_count;
-static uint8_t g_fail_seq;
-
-static void a_on_ack(synclink_t *sl, uint8_t seq, uint8_t status)
+static void test_snapshot(test_ctx_t *ctx)
 {
-    (void)sl;
-    g_ack_count++;
-    g_ack_seq = seq;
-    g_ack_status = status;
-}
-
-static void a_on_cmd_fail(synclink_t *sl, uint8_t seq)
-{
-    (void)sl;
-    g_fail_count++;
-    g_fail_seq = seq;
-}
-
-/* 建立 A=命令发起端, B=命令接收端 */
-static void setup_cmd_pair(synclink_t *a, synclink_t *b,
-                           synclink_transport_t *ta, synclink_transport_t *tb,
-                           synclink_config_t *ca, synclink_config_t *cb)
-{
-    pipe_reset(&g_a2b); pipe_reset(&g_b2a); g_now_ms = 0;
-    g_dev_speed = 0; g_reject_next = 0;
-    g_ack_count = 0; g_ack_seq = 0; g_ack_status = 0xFF;
-    g_fail_count = 0; g_fail_seq = 0;
-
-    ta->write = a_write; ta->now_ms = now_ms; ta->ctx = NULL;
-    tb->write = b_write; tb->now_ms = now_ms; tb->ctx = NULL;
-
-    memset(ca, 0, sizeof(*ca));
-    memset(cb, 0, sizeof(*cb));
-    ca->on_ack = a_on_ack;
-    ca->on_cmd_fail = a_on_cmd_fail;
-    cb->on_command = b_on_command;
-
-    synclink_init(a, ca, ta);
-    synclink_init(b, cb, tb);
-    synclink_register_field(b, F_U32, SYNCLINK_DT_U32, &g_dev_speed, 0);
-}
-
-static void test_command_ack_ok(test_ctx_t *ctx)
-{
-    synclink_t a, b;
-    synclink_transport_t ta, tb;
-    synclink_config_t ca, cb;
-    uint32_t val = 5000;
-    int seq;
-
-    setup_cmd_pair(&a, &b, &ta, &tb, &ca, &cb);
-
-    seq = synclink_send_command(&a, F_U32, SYNCLINK_DT_U32, &val, sizeof(val));
-    CHECK(ctx, seq > 0);
-    CHECK_EQ_INT(ctx, synclink_pending_count(&a), 1);
-
-    pump(&g_a2b, &b);              /* B 收到命令，应用并回 ACK */
-    CHECK_EQ_INT(ctx, g_dev_speed, 5000);
-    pump(&g_b2a, &a);              /* A 收到 ACK */
-    CHECK_EQ_INT(ctx, g_ack_count, 1);
-    CHECK_EQ_INT(ctx, g_ack_seq, seq);
-    CHECK_EQ_INT(ctx, g_ack_status, SYNCLINK_ACK_OK);
-    CHECK_EQ_INT(ctx, synclink_pending_count(&a), 0); /* 已确认，pending 清空 */
-}
-
-static void test_command_rejected(test_ctx_t *ctx)
-{
-    synclink_t a, b;
-    synclink_transport_t ta, tb;
-    synclink_config_t ca, cb;
-    uint32_t val = 9999;
-
-    setup_cmd_pair(&a, &b, &ta, &tb, &ca, &cb);
-    g_reject_next = 1;
-
-    synclink_send_command(&a, F_U32, SYNCLINK_DT_U32, &val, sizeof(val));
-    pump(&g_a2b, &b);
-    CHECK_EQ_INT(ctx, g_dev_speed, 0); /* 被拒绝，不应写入 */
-    pump(&g_b2a, &a);
-    CHECK_EQ_INT(ctx, g_ack_status, SYNCLINK_ACK_REJECTED);
-    CHECK_EQ_INT(ctx, synclink_pending_count(&a), 0);
-}
-
-static void test_command_unknown_field(test_ctx_t *ctx)
-{
-    synclink_t a, b;
-    synclink_transport_t ta, tb;
-    synclink_config_t ca, cb;
-    uint8_t val = 1;
-
-    setup_cmd_pair(&a, &b, &ta, &tb, &ca, &cb);
-    /* F_FLAG 未在 B 登记 */
-    synclink_send_command(&a, F_FLAG, SYNCLINK_DT_BOOL, &val, sizeof(val));
-    pump(&g_a2b, &b);
-    pump(&g_b2a, &a);
-    CHECK_EQ_INT(ctx, g_ack_status, SYNCLINK_ACK_UNKNOWN_FIELD);
-}
-
-static void test_command_retransmit_then_success(test_ctx_t *ctx)
-{
-    synclink_t a, b;
-    synclink_transport_t ta, tb;
-    synclink_config_t ca, cb;
-    uint32_t val = 1234;
-
-    setup_cmd_pair(&a, &b, &ta, &tb, &ca, &cb);
-
-    g_a2b.drop_next = 1; /* 丢掉首发命令帧 */
-    synclink_send_command(&a, F_U32, SYNCLINK_DT_U32, &val, sizeof(val));
-    pump(&g_a2b, &b);               /* 首帧被丢，B 没收到 */
-    CHECK_EQ_INT(ctx, g_dev_speed, 0);
-    CHECK_EQ_INT(ctx, synclink_pending_count(&a), 1);
-
-    g_now_ms += SYNCLINK_CMD_ACK_TIMEOUT_MS + 1; /* 触发超时 */
-    synclink_poll(&a);              /* 重传 */
-    pump(&g_a2b, &b);               /* 这次 B 收到 */
-    CHECK_EQ_INT(ctx, g_dev_speed, 1234);
-    pump(&g_b2a, &a);               /* A 收到 ACK */
-    CHECK_EQ_INT(ctx, g_ack_status, SYNCLINK_ACK_OK);
-    CHECK_EQ_INT(ctx, synclink_pending_count(&a), 0);
-}
-
-static void test_command_retransmit_exhausted(test_ctx_t *ctx)
-{
-    synclink_t a, b;
-    synclink_transport_t ta, tb;
-    synclink_config_t ca, cb;
-    uint32_t val = 1;
-    int seq, i;
-
-    setup_cmd_pair(&a, &b, &ta, &tb, &ca, &cb);
-
-    /* 丢掉首发 + 所有重传帧 */
-    g_a2b.drop_next = 1 + SYNCLINK_CMD_MAX_RETRIES;
-    seq = synclink_send_command(&a, F_U32, SYNCLINK_DT_U32, &val, sizeof(val));
-
-    for (i = 0; i < SYNCLINK_CMD_MAX_RETRIES; i++) {
-        g_now_ms += SYNCLINK_CMD_ACK_TIMEOUT_MS + 1;
-        synclink_poll(&a); /* 每次重传仍被丢弃 */
-    }
-    /* 再过一个超时，重传次数已耗尽 -> 失败回调 */
-    g_now_ms += SYNCLINK_CMD_ACK_TIMEOUT_MS + 1;
-    synclink_poll(&a);
-    CHECK_EQ_INT(ctx, g_fail_count, 1);
-    CHECK_EQ_INT(ctx, g_fail_seq, seq);
-    CHECK_EQ_INT(ctx, synclink_pending_count(&a), 0);
-}
-
-static void test_string_truncation(test_ctx_t *ctx)
-{
-    synclink_t a, b;
-    synclink_transport_t ta = { a_write, now_ms, NULL };
-    synclink_transport_t tb = { b_write, now_ms, NULL };
-    char src_name[64];
-    char mir_name[8]; /* 故意比源短，触发截断 */
-
-    pipe_reset(&g_a2b); pipe_reset(&g_b2a); g_now_ms = 0;
-    memset(src_name, 0, sizeof(src_name));
-    memset(mir_name, 0, sizeof(mir_name));
-    strcpy(src_name, "abcdefghij"); /* 10 字符 */
-
-    synclink_init(&a, NULL, &ta);
-    synclink_init(&b, NULL, &tb);
-    synclink_register_field(&a, F_NAME, SYNCLINK_DT_STRING, src_name, sizeof(src_name));
-    synclink_register_field(&b, F_NAME, SYNCLINK_DT_STRING, mir_name, sizeof(mir_name));
-
-    synclink_send_field(&a, F_NAME);
-    pump(&g_a2b, &b);
-    /* mir_name 容量 8，最多存 7 字符 + '\0' */
-    CHECK_EQ_INT(ctx, (int)strlen(mir_name), 7);
-    CHECK(ctx, strncmp(mir_name, "abcdefg", 7) == 0);
-}
-
-static void test_type_mismatch_on_command(test_ctx_t *ctx)
-{
-    synclink_t a, b;
-    synclink_transport_t ta, tb;
-    synclink_config_t ca, cb;
-    uint16_t val = 7; /* 用 U16 发往 U32 字段 */
-
-    setup_cmd_pair(&a, &b, &ta, &tb, &ca, &cb);
-    synclink_send_command(&a, F_U32, SYNCLINK_DT_U16, &val, sizeof(val));
-    pump(&g_a2b, &b);
-    pump(&g_b2a, &a);
-    CHECK_EQ_INT(ctx, g_ack_status, SYNCLINK_ACK_TYPE_MISMATCH);
-    CHECK_EQ_INT(ctx, g_dev_speed, 0);
+    observer_t o = {0};
+    const synclink_field_t fields[] = {
+        SYNCLINK_FIELD(2, SYNCLINK_U8, o.b, SYNCLINK_SUBSCRIBE),
+        SYNCLINK_FIELD(1, SYNCLINK_U8, o.a, SYNCLINK_SUBSCRIBE)
+    };
+    synclink_config_t cfg = {.fields = fields, .field_count = 2, .user = &o, .on_update = observe};
+    const uint8_t data[] = {1,0x11,5,2,0x11,7};
+    CHECK_EQ_INT(ctx, synclink_init(&o.link, &cfg), 0);
+    CHECK_EQ_INT(ctx, inject(&o.link, SYNCLINK_FRAME_DATA, data, sizeof(data)), 0);
+    CHECK(ctx, o.consistent && o.calls == 2 && o.order[0] == 2 && o.order[1] == 1);
+    CHECK_EQ_INT(ctx, o.feed_rc, SYNCLINK_ERR_BUSY);
+    CHECK_EQ_INT(ctx, o.poll_rc, SYNCLINK_ERR_BUSY);
+    CHECK_EQ_INT(ctx, synclink_send_all(&o.link), SYNCLINK_ERR_ARGUMENT);
+    const uint8_t cmd[] = {1,0,0,0,2,0x11,7};
+    CHECK_EQ_INT(ctx, inject(&o.link, SYNCLINK_FRAME_CMD, cmd, sizeof(cmd)), SYNCLINK_ERR_ACCESS);
+    CHECK_EQ_INT(ctx, inject(&o.link, SYNCLINK_FRAME_DATA, data, sizeof(data)), 0);
+    CHECK_EQ_INT(ctx, o.calls, 4);
 }
 
 void run_synclink_tests(test_ctx_t *ctx);
 void run_synclink_tests(test_ctx_t *ctx)
 {
-    RUN_TEST(ctx, test_send_all_roundtrip);
-    RUN_TEST(ctx, test_send_single_field);
-    RUN_TEST(ctx, test_command_ack_ok);
-    RUN_TEST(ctx, test_command_rejected);
-    RUN_TEST(ctx, test_command_unknown_field);
-    RUN_TEST(ctx, test_command_retransmit_then_success);
-    RUN_TEST(ctx, test_command_retransmit_exhausted);
-    RUN_TEST(ctx, test_string_truncation);
-    RUN_TEST(ctx, test_type_mismatch_on_command);
+    RUN_TEST(ctx, test_snapshot);
+    RUN_TEST(ctx, test_config);
+    RUN_TEST(ctx, test_fields);
+    RUN_TEST(ctx, test_invalid_data);
+    RUN_TEST(ctx, test_capacity);
 }
-
-#ifdef SYNCLINK_TEST_STANDALONE
-int main(void)
-{
-    test_ctx_t ctx;
-    TEST_BEGIN(&ctx);
-    run_synclink_tests(&ctx);
-    printf("\nsynclink: %d checks, %d failures\n", ctx.checks, ctx.failures);
-    return ctx.failures == 0 ? 0 : 1;
-}
-#endif

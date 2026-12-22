@@ -1,45 +1,66 @@
-/**
- * synclink_config.h - 编译期配置
- *
- * 所有资源均为静态分配，大小由本文件决定。移植时按目标平台 RAM 调整。
- * 集成到现有工程时，可在编译器命令行用 -D 覆盖这些宏，或直接修改本文件。
- */
+/* 全部编译单元必须使用相同的配置。可通过 -D 或 CMake 覆盖。 */
 #ifndef SYNCLINK_CONFIG_H
 #define SYNCLINK_CONFIG_H
 
-/* 字段表最大字段数（发送/接收两端各自登记） */
-#ifndef SYNCLINK_MAX_FIELDS
-#define SYNCLINK_MAX_FIELDS 32
-#endif
-
-/* 单个字符串字段最大字节数（不含结尾 '\0'）。受协议 VLEN(1字节) 限制，<= 255 */
-#ifndef SYNCLINK_MAX_STRING_LEN
-#define SYNCLINK_MAX_STRING_LEN 64
-#endif
-
-/* 发送帧 payload 缓冲区大小（字节）。须容纳 send_all 时所有字段的 TLV 总和 */
+/* DATA 发送、所有帧接收的正文上限。单字段发送和 CMD/ACK 使用更小的缓冲。 */
 #ifndef SYNCLINK_TX_PAYLOAD_SIZE
 #define SYNCLINK_TX_PAYLOAD_SIZE 512
 #endif
-
-/* 接收帧 payload 缓冲区大小（字节）。须 >= 对端单帧最大 payload */
 #ifndef SYNCLINK_RX_PAYLOAD_SIZE
 #define SYNCLINK_RX_PAYLOAD_SIZE 512
 #endif
 
-/* 待确认命令（pending）表大小：同时在途、未收到 ACK 的命令上限 */
-#ifndef SYNCLINK_MAX_PENDING
-#define SYNCLINK_MAX_PENDING 8
+/* 单个值的字节数上限，字符串不计尾部 NUL。 */
+#ifndef SYNCLINK_MAX_VALUE_SIZE
+#define SYNCLINK_MAX_VALUE_SIZE 64
 #endif
 
-/* 命令重传：单条命令最大重传次数（不含首发） */
+/* 置 0 可分别裁掉命令发送端（含重传缓冲）、接收端（含去重记录）。 */
+#ifndef SYNCLINK_MAX_PENDING
+#define SYNCLINK_MAX_PENDING 4
+#endif
+#ifndef SYNCLINK_ENABLE_CMD_RX
+#define SYNCLINK_ENABLE_CMD_RX 1
+#endif
+
+/* 两端使用相同的请求号窗口。窗口内可乱序，过期命令不会被执行。 */
+#ifndef SYNCLINK_CMD_WINDOW
+#define SYNCLINK_CMD_WINDOW 16
+#endif
+#ifndef SYNCLINK_CMD_ACK_TIMEOUT_MS
+#define SYNCLINK_CMD_ACK_TIMEOUT_MS 200
+#endif
 #ifndef SYNCLINK_CMD_MAX_RETRIES
 #define SYNCLINK_CMD_MAX_RETRIES 3
 #endif
 
-/* 命令重传：等待 ACK 的超时时间（毫秒），超时未确认则重传 */
-#ifndef SYNCLINK_CMD_ACK_TIMEOUT_MS
-#define SYNCLINK_CMD_ACK_TIMEOUT_MS 200
+/* COBS 最坏情况也要能用 16 位长度表示。 */
+#if SYNCLINK_TX_PAYLOAD_SIZE < 1 || SYNCLINK_TX_PAYLOAD_SIZE > 65273
+#error "SYNCLINK_TX_PAYLOAD_SIZE must be 1..65273"
+#endif
+#if SYNCLINK_RX_PAYLOAD_SIZE < 1 || SYNCLINK_RX_PAYLOAD_SIZE > 65273
+#error "SYNCLINK_RX_PAYLOAD_SIZE must be 1..65273"
+#endif
+#if SYNCLINK_MAX_VALUE_SIZE < 8 || SYNCLINK_MAX_VALUE_SIZE > 255
+#error "SYNCLINK_MAX_VALUE_SIZE must be 8..255"
+#endif
+#if SYNCLINK_ENABLE_CMD_RX != 0 && SYNCLINK_ENABLE_CMD_RX != 1
+#error "SYNCLINK_ENABLE_CMD_RX must be 0 or 1"
+#endif
+#if SYNCLINK_CMD_WINDOW < 1 || SYNCLINK_CMD_WINDOW > 255
+#error "SYNCLINK_CMD_WINDOW must be 1..255"
+#endif
+#if SYNCLINK_MAX_PENDING < 0 || SYNCLINK_MAX_PENDING > SYNCLINK_CMD_WINDOW
+#error "SYNCLINK_MAX_PENDING must be 0..SYNCLINK_CMD_WINDOW"
+#endif
+#if SYNCLINK_MAX_PENDING && SYNCLINK_RX_PAYLOAD_SIZE < 5
+#error "SYNCLINK_RX_PAYLOAD_SIZE must fit an ACK (5 bytes)"
+#endif
+#if SYNCLINK_CMD_MAX_RETRIES < 0 || SYNCLINK_CMD_MAX_RETRIES > 255
+#error "SYNCLINK_CMD_MAX_RETRIES must be 0..255"
+#endif
+#if SYNCLINK_CMD_ACK_TIMEOUT_MS < 1 || SYNCLINK_CMD_ACK_TIMEOUT_MS > 2147483647
+#error "SYNCLINK_CMD_ACK_TIMEOUT_MS must be 1..2147483647"
 #endif
 
-#endif /* SYNCLINK_CONFIG_H */
+#endif

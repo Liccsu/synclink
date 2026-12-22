@@ -1,410 +1,371 @@
-/**
- * synclink.c - 数据同步层实现
- */
-#include "synclink.h"
-#include <string.h>
+#include "synclink_internal.h"
+#include <float.h>
 
-uint8_t synclink_dtype_size(synclink_dtype_t dtype)
+/* 变长类型与不支持的本机类型均返回 0。 */
+uint8_t sl_width(synclink_dtype_t type)
 {
-    switch (dtype) {
-    case SYNCLINK_DT_U8:
-    case SYNCLINK_DT_I8:
-    case SYNCLINK_DT_BOOL: return 1;
-    case SYNCLINK_DT_U16:
-    case SYNCLINK_DT_I16:  return 2;
-    case SYNCLINK_DT_U32:
-    case SYNCLINK_DT_I32:
-    case SYNCLINK_DT_F32:  return 4;
-    case SYNCLINK_DT_U64:
-    case SYNCLINK_DT_I64:
-    case SYNCLINK_DT_F64:  return 8;
-    case SYNCLINK_DT_STRING: return 0; /* 变长 */
-    default: return 0;
-    }
+    static const uint8_t sizes[] = {
+        0, 1, 1, 2, 2, 4, 4, 8, 8,
+        sizeof(float) == 4 && FLT_RADIX == 2 && FLT_MANT_DIG == 24 && FLT_MAX_EXP == 128 ? 4 : 0,
+        sizeof(double) == 8 && FLT_RADIX == 2 && DBL_MANT_DIG == 53 && DBL_MAX_EXP == 1024 ? 8 : 0,
+        1
+    };
+    return (unsigned)type < SYNCLINK_COUNT_OF(sizes) ? sizes[type] : 0;
 }
 
-/* 在字段表中按 id 查找已占用槽位，未找到返回 NULL */
-static synclink_field_t *find_field(synclink_t *sl, uint8_t id)
+/* ID 占用标记只在校验期间使用，不在实例中常驻 256 项索引。 */
+static bool seen(uint8_t bits[32], uint8_t id)
 {
-    uint8_t i;
-    for (i = 0; i < SYNCLINK_MAX_FIELDS; i++) {
-        if (sl->fields[i].used && sl->fields[i].id == id) {
-            return &sl->fields[i];
+    uint8_t mask = (uint8_t)(1u << (id & 7));
+    uint8_t *slot = &bits[id >> 3];
+    if (*slot & mask) {
+        return true;
+    }
+    *slot |= mask;
+    return false;
+}
+
+static int check_field(const synclink_field_t *f)
+{
+    if (!f->ptr || !f->access ||
+        (f->access & ~(SYNCLINK_PUBLISH | SYNCLINK_SUBSCRIBE | SYNCLINK_WRITABLE))) {
+        return SYNCLINK_ERR_ARGUMENT;
+    }
+#if !SYNCLINK_ENABLE_CMD_RX
+    if (f->access & SYNCLINK_WRITABLE) {
+        return SYNCLINK_ERR_DISABLED;
+    }
+#endif
+    if (f->type == SYNCLINK_STRING || f->type == SYNCLINK_BYTES) {
+        size_t max = SYNCLINK_MAX_VALUE_SIZE + (f->type == SYNCLINK_STRING);
+        return (f->size && f->size <= max) ? SYNCLINK_OK : SYNCLINK_ERR_RANGE;
+    }
+    uint8_t width = sl_width((synclink_dtype_t)f->type);
+    return width && f->size == width ? SYNCLINK_OK : SYNCLINK_ERR_TYPE;
+}
+
+int synclink_init(synclink_t *sl, const synclink_config_t *cfg)
+{
+    if (!sl || !cfg || cfg->field_count > 256 || (cfg->field_count && !cfg->fields)) {
+        return SYNCLINK_ERR_ARGUMENT;
+    }
+    uint8_t ids[32] = {0};
+    for (size_t i = 0; i < cfg->field_count; ++i) {
+        const synclink_field_t *f = &cfg->fields[i];
+        if (seen(ids, f->id)) {
+            return SYNCLINK_ERR_DUP_ID;
+        }
+        if (!cfg->write && (f->access & (SYNCLINK_PUBLISH | SYNCLINK_WRITABLE))) {
+            return SYNCLINK_ERR_ARGUMENT;
+        }
+        int rc = check_field(f);
+        if (rc != SYNCLINK_OK) {
+            return rc;
+        }
+    }
+    sl->cfg = *cfg;
+    synclink_decoder_reset(&sl->decoder);
+#if SYNCLINK_MAX_PENDING
+    sl->next_request = cfg->first_request ? cfg->first_request : 1;
+    sl->pending_count = 0;
+    sl->polling = false;
+    for (size_t i = 0; i < SYNCLINK_MAX_PENDING; ++i) {
+        sl->pending[i].request = 0;
+    }
+#endif
+#if SYNCLINK_ENABLE_CMD_RX
+    sl->newest = 0;
+    memset(sl->history, 0, sizeof(sl->history));
+#endif
+    return SYNCLINK_OK;
+}
+
+/* 同序表走 hint，连续 ID 按偏移查找。稀疏乱序表仍可直接使用。 */
+const synclink_field_t *sl_find(const synclink_t *sl, uint8_t id, size_t hint)
+{
+    const synclink_field_t *table = sl->cfg.fields;
+    size_t n = sl->cfg.field_count;
+    if (!n) {
+        return NULL;
+    }
+    if (hint < n && table[hint].id == id) {
+        return &table[hint];
+    }
+    size_t offset = (uint8_t)(id - table[0].id);
+    if (offset < n && table[offset].id == id) {
+        return &table[offset];
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (table[i].id == id) {
+            return &table[i];
         }
     }
     return NULL;
 }
 
-/* 取字段当前值的有效字节数：STRING 用 strnlen，定长类型用类型宽度 */
-static uint8_t field_value_len(const synclink_field_t *f)
+/* 标量在主机序和小端线序之间转换。两方向操作相同，不做未对齐的类型解引用。 */
+void sl_copy_value(void *dst, const sl_tlv_t *tlv)
 {
-    if (f->dtype == SYNCLINK_DT_STRING) {
-        const char *s = (const char *)f->ptr;
-        uint8_t n = 0;
-        while (n < f->max_len && s[n] != '\0') {
-            n++;
+    const uint16_t one = 1;
+    if (*(const unsigned char *)&one || tlv->type >= SYNCLINK_STRING) {
+        if (tlv->len) {
+            memcpy(dst, tlv->data, tlv->len);
         }
-        return n;
+    } else {
+        uint8_t *bytes = dst;
+        for (size_t i = 0; i < tlv->len; ++i) {
+            bytes[i] = tlv->data[tlv->len - 1u - i];
+        }
     }
-    return synclink_dtype_size(f->dtype);
 }
 
-/* 把一个字段写成 TLV 追加到 buf。返回写入字节数，不足返回 -1 */
-static int append_tlv(uint8_t *buf, uint16_t cap, const synclink_field_t *f)
+void sl_write_tlv(uint8_t *out, const sl_tlv_t *tlv)
 {
-    uint8_t vlen = field_value_len(f);
-    if ((uint16_t)(SYNCLINK_TLV_HEADER + vlen) > cap) {
-        return -1;
+    *out++ = tlv->id;
+    *out++ = (uint8_t)((tlv->type << 4) | (tlv->len < 15 ? tlv->len : 15));
+    if (tlv->len >= 15) {
+        *out++ = tlv->len;
     }
-    buf[0] = f->id;
-    buf[1] = (uint8_t)f->dtype;
-    buf[2] = vlen;
-    memcpy(&buf[3], f->ptr, vlen);
-    return (int)(SYNCLINK_TLV_HEADER + vlen);
+    sl_copy_value(out, tlv);
 }
 
-int synclink_init(synclink_t *sl, const synclink_config_t *cfg,
-                  const synclink_transport_t *transport)
+int sl_read_tlv(sl_tlv_t *tlv, const uint8_t *body, size_t remaining)
 {
-    if (sl == NULL || transport == NULL ||
-        transport->write == NULL || transport->now_ms == NULL) {
-        return SYNCLINK_ERR_NULL;
+    if (remaining < 2) {
+        return SYNCLINK_ERR_FRAME;
     }
-    memset(sl, 0, sizeof(*sl));
-    sl->transport = *transport;
-    if (cfg != NULL) {
-        sl->cfg = *cfg;
+    tlv->id = body[0];
+    tlv->type = body[1] >> 4;
+    tlv->len = body[1] & 15u;
+    if (tlv->len == 15) {
+        if (remaining < 3 || body[2] < 15) {
+            return SYNCLINK_ERR_FRAME;
+        }
+        tlv->len = body[2];
     }
-    synclink_decoder_init(&sl->decoder, NULL, NULL); /* cb 在 feed 时按实例绑定 */
-    sl->next_seq = 1;
-    return SYNCLINK_OK;
+    size_t size = sl_tlv_size(tlv->len);
+    if (size > remaining) {
+        return SYNCLINK_ERR_FRAME;
+    }
+    tlv->data = body + (size - tlv->len);
+    return (int)size;
 }
 
-int synclink_register_field(synclink_t *sl, uint8_t id, synclink_dtype_t dtype,
-                            void *ptr, uint8_t max_len)
+int sl_validate(const synclink_field_t *field, const sl_tlv_t *tlv)
 {
-    uint8_t i;
-    int free_slot = -1;
-
-    if (sl == NULL || ptr == NULL) {
-        return SYNCLINK_ERR_NULL;
+    if (field->type != tlv->type) {
+        return SYNCLINK_ERR_TYPE;
     }
-    if (dtype == SYNCLINK_DT_STRING) {
-        if (max_len == 0 || max_len > (SYNCLINK_MAX_STRING_LEN + 1)) {
+    if (tlv->type == SYNCLINK_STRING) {
+        if (tlv->len >= field->size || memchr(tlv->data, 0, tlv->len)) {
             return SYNCLINK_ERR_RANGE;
         }
+    } else if (tlv->len != field->size) {
+        return SYNCLINK_ERR_TYPE;
+    } else if (tlv->type == SYNCLINK_BOOL && tlv->data[0] > 1) {
+        return SYNCLINK_ERR_RANGE;
     }
-    for (i = 0; i < SYNCLINK_MAX_FIELDS; i++) {
-        if (sl->fields[i].used) {
-            if (sl->fields[i].id == id) {
-                return SYNCLINK_ERR_DUP_ID;
-            }
-        } else if (free_slot < 0) {
-            free_slot = (int)i;
-        }
-    }
-    if (free_slot < 0) {
-        return SYNCLINK_ERR_FULL;
-    }
-    sl->fields[free_slot].id      = id;
-    sl->fields[free_slot].dtype   = dtype;
-    sl->fields[free_slot].ptr     = ptr;
-    sl->fields[free_slot].max_len = max_len;
-    sl->fields[free_slot].used    = 1;
     return SYNCLINK_OK;
 }
 
-/* 编码并通过 transport 发送一帧 */
-static int emit_frame(synclink_t *sl, synclink_frame_type_t type, uint8_t seq,
-                      const uint8_t *payload, uint16_t len)
+static void sl_store(const synclink_field_t *field, const sl_tlv_t *tlv)
 {
-    uint8_t frame[SYNCLINK_FRAME_OVERHEAD + SYNCLINK_TX_PAYLOAD_SIZE];
-    int n = synclink_encode_frame(frame, sizeof(frame), type, seq, payload, len);
-    uint16_t written;
-    if (n < 0) {
-        return n;
+    sl_copy_value(field->ptr, tlv);
+    if (field->type == SYNCLINK_STRING) {
+        ((char *)field->ptr)[tlv->len] = '\0';
     }
-    written = sl->transport.write(sl->transport.ctx, frame, (uint16_t)n);
-    return (written == (uint16_t)n) ? SYNCLINK_OK : SYNCLINK_ERR_TX;
+}
+
+void sl_apply(synclink_t *sl, const synclink_field_t *field, const sl_tlv_t *tlv)
+{
+    sl_store(field, tlv);
+    if (sl->cfg.on_update) {
+        sl->cfg.on_update(sl->cfg.user, field->id);
+    }
+}
+
+int sl_write(const synclink_t *sl, const uint8_t *frame, size_t len)
+{
+    if (!sl->cfg.write) {
+        return SYNCLINK_ERR_ARGUMENT;
+    }
+    return sl->cfg.write(sl->cfg.user, frame, len) == len ? SYNCLINK_OK : SYNCLINK_ERR_TX;
+}
+
+static int append_field(uint8_t *out, size_t available, const synclink_field_t *f)
+{
+    if (!f) {
+        return SYNCLINK_ERR_NOT_FOUND;
+    }
+    if (!(f->access & SYNCLINK_PUBLISH)) {
+        return SYNCLINK_ERR_ACCESS;
+    }
+    sl_tlv_t tlv = {f->ptr, f->id, f->type, (uint8_t)f->size};
+    if (f->type == SYNCLINK_STRING) {
+        const uint8_t *end = memchr(f->ptr, 0, f->size);
+        if (!end) {
+            return SYNCLINK_ERR_RANGE;
+        }
+        tlv.len = (uint8_t)(end - tlv.data);
+    } else if (f->type == SYNCLINK_BOOL && tlv.data[0] > 1) {
+        return SYNCLINK_ERR_RANGE;
+    }
+    size_t size = sl_tlv_size(tlv.len);
+    if (size > available) {
+        return SYNCLINK_ERR_OVERFLOW;
+    }
+    sl_write_tlv(out, &tlv);
+    return (int)size;
+}
+
+/* 原地编码：只留一个完整帧缓冲，不为 ACK 和单字段发送分配全量缓冲。 */
+static int send_data(synclink_t *sl, uint8_t *frame, size_t capacity, size_t used)
+{
+    size_t len;
+    int rc = synclink_encode_frame(frame, SYNCLINK_FRAME_SIZE(capacity), SYNCLINK_FRAME_DATA,
+                                   frame + SYNCLINK_BODY_OFFSET(capacity), used, &len);
+    return rc == SYNCLINK_OK ? sl_write(sl, frame, len) : rc;
 }
 
 int synclink_send_field(synclink_t *sl, uint8_t id)
 {
-    uint8_t payload[SYNCLINK_TX_PAYLOAD_SIZE];
-    synclink_field_t *f;
-    int n;
-    if (sl == NULL) {
-        return SYNCLINK_ERR_NULL;
+    if (!sl) {
+        return SYNCLINK_ERR_ARGUMENT;
     }
-    f = find_field(sl, id);
-    if (f == NULL) {
-        return SYNCLINK_ERR_NOT_FOUND;
+    enum { limit = SYNCLINK_MAX_VALUE_SIZE + 3 < SYNCLINK_TX_PAYLOAD_SIZE
+                       ? SYNCLINK_MAX_VALUE_SIZE + 3 : SYNCLINK_TX_PAYLOAD_SIZE };
+    uint8_t frame[SYNCLINK_FRAME_SIZE(limit)];
+    int n = append_field(frame + SYNCLINK_BODY_OFFSET(limit), limit, sl_find(sl, id, 0));
+    return n < 0 ? n : send_data(sl, frame, limit, (size_t)n);
+}
+
+static int send_batch(synclink_t *sl, const uint8_t *ids, size_t count)
+{
+    uint8_t frame[SYNCLINK_FRAME_SIZE(SYNCLINK_TX_PAYLOAD_SIZE)];
+    uint8_t *body = frame + SYNCLINK_BODY_OFFSET(SYNCLINK_TX_PAYLOAD_SIZE);
+    uint8_t bits[32];
+    if (ids) {
+        memset(bits, 0, sizeof(bits));
     }
-    n = append_tlv(payload, sizeof(payload), f);
-    if (n < 0) {
-        return SYNCLINK_ERR_OVERFLOW;
+    size_t used = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const synclink_field_t *f;
+        if (ids) {
+            if (seen(bits, ids[i])) {
+                return SYNCLINK_ERR_DUP_ID;
+            }
+            f = sl_find(sl, ids[i], i);
+        } else {
+            f = &sl->cfg.fields[i];
+            if (!(f->access & SYNCLINK_PUBLISH)) {
+                continue;
+            }
+        }
+        int n = append_field(body + used, SYNCLINK_TX_PAYLOAD_SIZE - used, f);
+        if (n < 0) {
+            return n;
+        }
+        used += (size_t)n;
     }
-    return emit_frame(sl, SYNCLINK_FRAME_DATA, 0, payload, (uint16_t)n);
+    return send_data(sl, frame, SYNCLINK_TX_PAYLOAD_SIZE, used);
+}
+
+int synclink_send_fields(synclink_t *sl, const uint8_t *ids, size_t count)
+{
+    if (!sl || !ids || !count || count > 256) {
+        return SYNCLINK_ERR_ARGUMENT;
+    }
+    return send_batch(sl, ids, count);
 }
 
 int synclink_send_all(synclink_t *sl)
 {
-    uint8_t payload[SYNCLINK_TX_PAYLOAD_SIZE];
-    uint16_t off = 0;
-    uint8_t i;
-    if (sl == NULL) {
-        return SYNCLINK_ERR_NULL;
+    return sl ? send_batch(sl, NULL, sl->cfg.field_count) : SYNCLINK_ERR_ARGUMENT;
+}
+
+/* 先验证整个 DATA，再写回。残缺尾部、非法值等不会造成部分更新。
+ * 跳过本端不订阅的字段，允许发送端扩展表。 */
+static int handle_data(synclink_t *sl, const uint8_t *body, size_t len)
+{
+    if (!len) {
+        return SYNCLINK_OK;
     }
-    for (i = 0; i < SYNCLINK_MAX_FIELDS; i++) {
-        if (sl->fields[i].used) {
-            int n = append_tlv(&payload[off], (uint16_t)(sizeof(payload) - off),
-                               &sl->fields[i]);
+    uint8_t bits[32];
+    for (int pass = 0; pass < 2; ++pass) {
+        size_t index = 0;
+        for (size_t i = 0; i < len; ) {
+            sl_tlv_t tlv;
+            int n = sl_read_tlv(&tlv, body + i, len - i);
             if (n < 0) {
-                return SYNCLINK_ERR_OVERFLOW;
+                return n;
             }
-            off += (uint16_t)n;
-        }
-    }
-    return emit_frame(sl, SYNCLINK_FRAME_DATA, 0, payload, off);
-}
-
-/* 分配下一个非零序列号（0 保留给 DATA 帧不参与 ACK） */
-static uint8_t alloc_seq(synclink_t *sl)
-{
-    uint8_t s = sl->next_seq++;
-    if (sl->next_seq == 0) {
-        sl->next_seq = 1;
-    }
-    return s;
-}
-
-int synclink_send_command(synclink_t *sl, uint8_t id, synclink_dtype_t dtype,
-                          const void *val, uint8_t len)
-{
-    uint8_t i;
-    int slot = -1;
-    uint8_t seq;
-    synclink_pending_t *p;
-    uint8_t vlen;
-    int n;
-
-    if (sl == NULL || val == NULL) {
-        return SYNCLINK_ERR_NULL;
-    }
-    /* 校验长度：定长类型须与类型宽度一致；STRING 不超过配置上限 */
-    if (dtype == SYNCLINK_DT_STRING) {
-        if (len > SYNCLINK_MAX_STRING_LEN) {
-            return SYNCLINK_ERR_RANGE;
-        }
-        vlen = len;
-    } else {
-        vlen = synclink_dtype_size(dtype);
-        if (vlen == 0 || len != vlen) {
-            return SYNCLINK_ERR_TYPE;
-        }
-    }
-
-    for (i = 0; i < SYNCLINK_MAX_PENDING; i++) {
-        if (!sl->pending[i].used) {
-            slot = (int)i;
-            break;
-        }
-    }
-    if (slot < 0) {
-        return SYNCLINK_ERR_FULL;
-    }
-
-    seq = alloc_seq(sl);
-    p = &sl->pending[slot];
-    {
-        uint8_t tlv[SYNCLINK_TLV_HEADER + SYNCLINK_MAX_STRING_LEN];
-        tlv[0] = id;
-        tlv[1] = (uint8_t)dtype;
-        tlv[2] = vlen;
-        memcpy(&tlv[3], val, vlen);
-        n = synclink_encode_frame(p->frame, sizeof(p->frame),
-                                  SYNCLINK_FRAME_CMD, seq, tlv,
-                                  (uint16_t)(SYNCLINK_TLV_HEADER + vlen));
-    }
-    if (n < 0) {
-        return n;
-    }
-
-    p->seq       = seq;
-    p->retries   = 0;
-    p->frame_len = (uint16_t)n;
-    p->sent_ms   = sl->transport.now_ms(sl->transport.ctx);
-    p->used      = 1;
-
-    if (sl->transport.write(sl->transport.ctx, p->frame, p->frame_len) != p->frame_len) {
-        p->used = 0;
-        return SYNCLINK_ERR_TX;
-    }
-    return (int)seq;
-}
-
-/* 把收到的值写入字段。STRING 截断到 max_len-1 并补 '\0' */
-static void write_field_value(synclink_field_t *f, const uint8_t *value, uint8_t len)
-{
-    if (f->dtype == SYNCLINK_DT_STRING) {
-        uint8_t cap = (f->max_len > 0) ? (uint8_t)(f->max_len - 1) : 0;
-        uint8_t n = (len < cap) ? len : cap;
-        memcpy(f->ptr, value, n);
-        ((char *)f->ptr)[n] = '\0';
-    } else {
-        memcpy(f->ptr, value, synclink_dtype_size(f->dtype));
-    }
-}
-
-/* 处理 DATA 帧：遍历 TLV，类型匹配则写回字段镜像并通知 */
-static void handle_data(synclink_t *sl, const uint8_t *payload, uint16_t len)
-{
-    uint16_t off = 0;
-    while ((uint16_t)(off + SYNCLINK_TLV_HEADER) <= len) {
-        uint8_t id    = payload[off];
-        uint8_t dtype = payload[off + 1];
-        uint8_t vlen  = payload[off + 2];
-        const uint8_t *value = &payload[off + 3];
-        synclink_field_t *f;
-
-        if ((uint16_t)(off + SYNCLINK_TLV_HEADER + vlen) > len) {
-            break; /* 残缺 TLV，停止解析 */
-        }
-        f = find_field(sl, id);
-        if (f != NULL && (uint8_t)f->dtype == dtype) {
-            write_field_value(f, value, vlen);
-            if (sl->cfg.on_data != NULL) {
-                sl->cfg.on_data(sl, id);
+            i += (size_t)n;
+            const synclink_field_t *f = sl_find(sl, tlv.id, index++);
+            bool subscribed = f && (f->access & SYNCLINK_SUBSCRIBE);
+            if (pass) {
+                if (subscribed) {
+                    sl_store(f, &tlv);
+                }
+                continue;
+            }
+            if (subscribed) {
+                int rc = sl_validate(f, &tlv);
+                if (rc != SYNCLINK_OK) {
+                    return rc;
+                }
+            }
+            /* 单字段通过校验即可写回，无需重复解析或扫描通知表。 */
+            if ((size_t)n == len) {
+                if (subscribed) {
+                    sl_apply(sl, f, &tlv);
+                }
+                return SYNCLINK_OK;
+            }
+            if (index == 1) {
+                memset(bits, 0, sizeof(bits));
+            }
+            if (seen(bits, tlv.id)) {
+                return SYNCLINK_ERR_DUP_ID;
             }
         }
-        off += (uint16_t)(SYNCLINK_TLV_HEADER + vlen);
     }
-}
-
-/* 处理 CMD 帧：取单个 TLV，校验并应用，回 ACK */
-static void handle_cmd(synclink_t *sl, uint8_t seq, const uint8_t *payload, uint16_t len)
-{
-    synclink_ack_status_t status;
-    uint8_t id, dtype, vlen;
-    const uint8_t *value;
-    synclink_field_t *f;
-    uint8_t ack[2];
-
-    if (len < SYNCLINK_TLV_HEADER) {
-        return; /* 残缺，不回 ACK */
-    }
-    id    = payload[0];
-    dtype = payload[1];
-    vlen  = payload[2];
-    value = &payload[3];
-    if ((uint16_t)(SYNCLINK_TLV_HEADER + vlen) > len) {
-        return;
-    }
-
-    f = find_field(sl, id);
-    if (f == NULL) {
-        status = SYNCLINK_ACK_UNKNOWN_FIELD;
-    } else if ((uint8_t)f->dtype != dtype) {
-        status = SYNCLINK_ACK_TYPE_MISMATCH;
-    } else if (sl->cfg.on_command != NULL) {
-        status = sl->cfg.on_command(sl, id, (synclink_dtype_t)dtype, value, vlen);
-        if (status == SYNCLINK_ACK_OK) {
-            write_field_value(f, value, vlen);
-        }
-    } else {
-        write_field_value(f, value, vlen); /* 无回调则默认应用 */
-        status = SYNCLINK_ACK_OK;
-    }
-
-    ack[0] = seq;
-    ack[1] = (uint8_t)status;
-    (void)emit_frame(sl, SYNCLINK_FRAME_ACK, seq, ack, 2);
-}
-
-/* 处理 ACK 帧：匹配 pending 并移除，触发回调 */
-static void handle_ack(synclink_t *sl, const uint8_t *payload, uint16_t len)
-{
-    uint8_t req_seq, status, i;
-    if (len < 2) {
-        return;
-    }
-    req_seq = payload[0];
-    status  = payload[1];
-    for (i = 0; i < SYNCLINK_MAX_PENDING; i++) {
-        if (sl->pending[i].used && sl->pending[i].seq == req_seq) {
-            sl->pending[i].used = 0;
-            if (sl->cfg.on_ack != NULL) {
-                sl->cfg.on_ack(sl, req_seq, status);
+    /* 回调能看到同一帧内的其它新值，且无需为待通知字段另建队列。 */
+    if (sl->cfg.on_update) {
+        for (size_t i = 0; i < sl->cfg.field_count; ++i) {
+            const synclink_field_t *f = &sl->cfg.fields[i];
+            if ((f->access & SYNCLINK_SUBSCRIBE) && (bits[f->id >> 3] & (1u << (f->id & 7)))) {
+                sl->cfg.on_update(sl->cfg.user, f->id);
             }
-            return;
         }
     }
+    return SYNCLINK_OK;
 }
 
-/* 解析器整帧就绪回调：按帧类型分发 */
-static void frame_dispatch(void *user, synclink_frame_type_t type,
-                           uint8_t seq, const uint8_t *payload, uint16_t len)
+static int dispatch(void *user, synclink_frame_type_t type, const uint8_t *body, size_t len)
 {
-    synclink_t *sl = (synclink_t *)user;
     switch (type) {
-    case SYNCLINK_FRAME_DATA: handle_data(sl, payload, len); break;
-    case SYNCLINK_FRAME_CMD:  handle_cmd(sl, seq, payload, len); break;
-    case SYNCLINK_FRAME_ACK:  handle_ack(sl, payload, len); break;
-    default: break;
+    case SYNCLINK_FRAME_DATA: return handle_data(user, body, len);
+#if SYNCLINK_ENABLE_CMD_RX
+    case SYNCLINK_FRAME_CMD: return sl_handle_cmd(user, body, len);
+#endif
+#if SYNCLINK_MAX_PENDING
+    case SYNCLINK_FRAME_ACK: return sl_handle_ack(user, body, len);
+#endif
+    default: return SYNCLINK_ERR_DISABLED;
     }
 }
 
-void synclink_feed(synclink_t *sl, const uint8_t *data, uint16_t len)
+int synclink_feed(synclink_t *sl, const uint8_t *data, size_t len)
 {
-    if (sl == NULL || data == NULL) {
-        return;
+    if (!sl) {
+        return SYNCLINK_ERR_ARGUMENT;
     }
-    /* 绑定回调与 user 到本实例（init 时无法引用实例地址，故此处确保绑定） */
-    sl->decoder.cb   = frame_dispatch;
-    sl->decoder.user = sl;
-    synclink_decoder_feed(&sl->decoder, data, len);
+    return synclink_decoder_feed(&sl->decoder, data, len, dispatch, sl);
 }
 
-void synclink_poll(synclink_t *sl)
+void synclink_reset_rx(synclink_t *sl)
 {
-    uint8_t i;
-    uint32_t now;
-    if (sl == NULL) {
-        return;
+    if (sl && !sl->decoder.active) {
+        synclink_decoder_reset(&sl->decoder);
     }
-    now = sl->transport.now_ms(sl->transport.ctx);
-    for (i = 0; i < SYNCLINK_MAX_PENDING; i++) {
-        synclink_pending_t *p = &sl->pending[i];
-        if (!p->used) {
-            continue;
-        }
-        if ((uint32_t)(now - p->sent_ms) < SYNCLINK_CMD_ACK_TIMEOUT_MS) {
-            continue;
-        }
-        if (p->retries >= SYNCLINK_CMD_MAX_RETRIES) {
-            uint8_t seq = p->seq;
-            p->used = 0;
-            if (sl->cfg.on_cmd_fail != NULL) {
-                sl->cfg.on_cmd_fail(sl, seq);
-            }
-            continue;
-        }
-        p->retries++;
-        p->sent_ms = now;
-        (void)sl->transport.write(sl->transport.ctx, p->frame, p->frame_len);
-    }
-}
-
-uint8_t synclink_pending_count(const synclink_t *sl)
-{
-    uint8_t i, c = 0;
-    if (sl == NULL) {
-        return 0;
-    }
-    for (i = 0; i < SYNCLINK_MAX_PENDING; i++) {
-        if (sl->pending[i].used) {
-            c++;
-        }
-    }
-    return c;
 }

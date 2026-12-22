@@ -1,0 +1,59 @@
+name: SyncLink
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSYNCLINK_BUILD_BENCHMARKS=ON
+      - run: cmake --build build --config Release --parallel
+      - run: ctest --test-dir build -C Release --output-on-failure
+      - run: cmake --install build --config Release --prefix dist
+
+  sanitize:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Strict C99 with ASan and UBSan
+        run: |
+          cmake -S . -B build -DCMAKE_C_COMPILER=clang -DCMAKE_C_STANDARD=99 \
+            -DCMAKE_C_EXTENSIONS=OFF -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="-Werror -Wconversion -Wshadow -Wstrict-prototypes -fsanitize=address,undefined -fno-sanitize-recover=all"
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure
+      - name: Fuzz frame and TLV parsing
+        run: |
+          clang -std=c99 -O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
+            -Isrc src/*.c tests/fuzz_feed.c -o build/fuzz_feed
+          build/fuzz_feed -runs=50000 -max_len=2048
+
+  cross:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-s390x-linux-gnu libc6-dev-s390x-cross qemu-user gcc-arm-none-eabi libnewlib-dev
+      - name: Big-endian test suite
+        run: |
+          cmake -S . -B build -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=s390x \
+            -DCMAKE_C_COMPILER=s390x-linux-gnu-gcc -DCMAKE_EXE_LINKER_FLAGS=-static \
+            -DCMAKE_CROSSCOMPILING_EMULATOR=qemu-s390x -DSYNCLINK_BUILD_TESTS=ON \
+            -DSYNCLINK_BUILD_EXAMPLES=ON
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure
+      - name: Cortex-M4 compile check
+        run: |
+          arm-none-eabi-gcc -std=c99 -mcpu=cortex-m4 -mthumb -Os -fstack-usage \
+            -Wall -Wextra -Wpedantic -Werror -isystem /usr/include/newlib -Isrc \
+            -c src/*.c examples/example_gd32.c
+          arm-none-eabi-size -t synclink*.o

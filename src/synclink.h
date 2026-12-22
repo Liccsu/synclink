@@ -1,129 +1,137 @@
-/**
- * synclink.h - 数据同步层（对外主接口）
- *
- * 两端对称使用：各自登记字段表，发送侧从字段指针读值打包，接收侧按 ID 写回镜像。
- *
- *   GD32 端: 登记运行数据字段 -> synclink_send_field/synclink_send_all 同步给 ESP32。
- *            登记可写字段并设 on_command 回调，处理 ESP32 下发的命令。
- *   ESP32 端: 登记同名字段作镜像，feed 收到的 DATA 自动写回；
- *             synclink_send_command 下发命令，靠 ACK+重传保证可靠，synclink_poll 驱动重传。
- *
- * 集成步骤：
- *   1. 实现 synclink_transport_t 的 write / now_ms，调用 synclink_init。
- *   2. synclink_register_field 登记需要同步/可被设置的字段。
- *   3. 在串口接收处调用 synclink_feed 喂字节。
- *   4. 周期调用 synclink_poll（仅命令发起端需要，用于重传）。
- */
+/* SyncLink 2 — 无堆分配的双向字段同步和命令应答。最小示例见 examples/quickstart.c。 */
 #ifndef SYNCLINK_H
 #define SYNCLINK_H
 
-#include "synclink_types.h"
-#include "synclink_config.h"
-#include "synclink_transport.h"
 #include "synclink_codec.h"
+#include "synclink_transport.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* 字段表项：描述一个可同步/可设置的数据 */
+/* 字段权限可按位组合。只有显式授权的帧才能改写本地值。 */
+#define SYNCLINK_PUBLISH   0x01u  /* 可通过 DATA 发布 */
+#define SYNCLINK_SUBSCRIBE 0x02u  /* 可接收 DATA */
+#define SYNCLINK_WRITABLE  0x04u  /* 可接收 CMD */
+
 typedef struct {
-    uint8_t          id;       /* 字段唯一 ID */
-    synclink_dtype_t dtype;    /* 数据类型 */
-    void            *ptr;      /* 指向实际存储（发送时读、接收时写） */
-    uint8_t          max_len;  /* STRING 的缓冲容量（含终止符）；定长类型忽略 */
-    uint8_t          used;     /* 槽位是否已占用 */
+    void *ptr;
+    size_t size;        /* 存储字节数，STRING 包含结尾 NUL */
+    uint8_t id;
+    uint8_t type;
+    uint8_t access;
 } synclink_field_t;
 
-/* 待确认命令项（命令发起端用） */
+/* variable 传变量或数组本身，不能传指针。表和变量须在实例使用期间保持有效。 */
+#define SYNCLINK_FIELD(id, type, variable, access) \
+    { &(variable), sizeof(variable), (id), (type), (access) }
+
+/* 命令使用本机字节序。STRING/BYTES 借用 data，len 不含 NUL，接收端不可依赖 NUL。 */
 typedef struct {
-    uint8_t  seq;        /* 命令序列号 */
-    uint8_t  retries;    /* 已重传次数 */
-    uint8_t  used;       /* 槽位是否在途 */
-    uint16_t frame_len;  /* 已编码帧长度（重传直接复用） */
-    uint32_t sent_ms;    /* 上次发送时刻 */
-    uint8_t  frame[SYNCLINK_FRAME_OVERHEAD + SYNCLINK_TLV_HEADER + SYNCLINK_MAX_STRING_LEN];
-} synclink_pending_t;
+    uint8_t id;
+    synclink_dtype_t type;
+    union {
+        uint8_t u8;
+        int8_t i8;
+        uint16_t u16;
+        int16_t i16;
+        uint32_t u32;
+        int32_t i32;
+        uint64_t u64;
+        int64_t i64;
+        float f32;
+        double f64;
+        uint8_t boolean;
+        struct { const void *data; size_t len; } bytes;
+    } value;
+} synclink_command_t;
 
-struct synclink_s;
+/* 例如 synclink_send_command(&link, synclink_u32(ID_TARGET, 3000), NULL)。 */
+#define SYNCLINK_SCALAR(name, member, tag, ctype)                          \
+    static inline synclink_command_t synclink_##name(uint8_t id, ctype v) \
+    {                                                                     \
+        synclink_command_t cmd;                                           \
+        cmd.id = id;                                                      \
+        cmd.type = tag;                                                   \
+        cmd.value.member = v;                                             \
+        return cmd;                                                       \
+    }
 
-/* DATA 字段写回后的通知回调（接收端，可选）。值已写入字段 ptr */
-typedef void (*synclink_on_data_fn)(struct synclink_s *sl, uint8_t id);
+SYNCLINK_SCALAR(u8, u8, SYNCLINK_U8, uint8_t)
+SYNCLINK_SCALAR(i8, i8, SYNCLINK_I8, int8_t)
+SYNCLINK_SCALAR(u16, u16, SYNCLINK_U16, uint16_t)
+SYNCLINK_SCALAR(i16, i16, SYNCLINK_I16, int16_t)
+SYNCLINK_SCALAR(u32, u32, SYNCLINK_U32, uint32_t)
+SYNCLINK_SCALAR(i32, i32, SYNCLINK_I32, int32_t)
+SYNCLINK_SCALAR(u64, u64, SYNCLINK_U64, uint64_t)
+SYNCLINK_SCALAR(i64, i64, SYNCLINK_I64, int64_t)
+SYNCLINK_SCALAR(f32, f32, SYNCLINK_F32, float)
+SYNCLINK_SCALAR(f64, f64, SYNCLINK_F64, double)
+SYNCLINK_SCALAR(bool, boolean, SYNCLINK_BOOL, bool)
+#undef SYNCLINK_SCALAR
 
-/**
- * CMD 命令处理回调（命令接收端，可选）。返回 ACK 状态码决定是否应用并回传结果。
- * 返回 SYNCLINK_ACK_OK 时由内部把 value 写入字段；其它状态码则不写入。
- * 若未注册此回调，收到合法命令默认写入并回 SYNCLINK_ACK_OK。
- * @param value/len 命令携带的值（STRING 时不含终止符）
- */
-typedef synclink_ack_status_t (*synclink_on_command_fn)(struct synclink_s *sl,
-                                                        uint8_t id, synclink_dtype_t dtype,
-                                                        const uint8_t *value, uint8_t len);
+synclink_command_t synclink_string(uint8_t id, const char *value);
+synclink_command_t synclink_bytes(uint8_t id, const void *data, size_t len);
 
-/* 命令 ACK 回调（命令发起端，可选）。status 见 synclink_ack_status_t */
-typedef void (*synclink_on_ack_fn)(struct synclink_s *sl, uint8_t seq, uint8_t status);
-
-/* 命令最终失败回调（命令发起端，可选）：重传耗尽仍未收到 ACK */
-typedef void (*synclink_on_cmd_fail_fn)(struct synclink_s *sl, uint8_t seq);
-
-/* 配置：可选回调集合（不需要的置 NULL） */
+/* 所有回调共享 user，均同步执行。一个实例由单个任务驱动，不得重入 feed/poll。 */
 typedef struct {
-    synclink_on_data_fn     on_data;
-    synclink_on_command_fn  on_command;
-    synclink_on_ack_fn      on_ack;
-    synclink_on_cmd_fail_fn on_cmd_fail;
+    synclink_write_fn write;      /* 发送或接收命令时必填 */
+    synclink_now_ms_fn now_ms;    /* 仅发起命令时必填 */
+    void *user;
+    const synclink_field_t *fields;
+    size_t field_count;
+    void (*on_update)(void *user, uint8_t id);  /* 整帧写回后按字段表顺序通知 */
+    bool (*accept_command)(void *user, const synclink_command_t *cmd); /* 可选，写回前校验 */
+    void (*on_result)(void *user, uint32_t request, uint8_t id, int status); /* ACK 或超时 */
+    uint32_t first_request;       /* 初始请求号，0 默认从 1 开始 */
 } synclink_config_t;
 
-/* synclink 实例。整体静态分配，无动态内存 */
-typedef struct synclink_s {
-    synclink_transport_t transport;
-    synclink_config_t    cfg;
-    synclink_decoder_t   decoder;
-    synclink_field_t     fields[SYNCLINK_MAX_FIELDS];
-    synclink_pending_t   pending[SYNCLINK_MAX_PENDING];
-    uint8_t              next_seq; /* 命令序列号分配器 */
+/* 以下为实例内部存储，调用方只需分配 synclink_t，不能直接修改成员。 */
+#define SYNCLINK_CMD_BODY_SIZE (4u + 3u + SYNCLINK_MAX_VALUE_SIZE)
+
+typedef struct {
+    uint32_t request;
+    uint32_t sent_ms;
+    uint16_t len;
+    uint8_t retries;
+    uint8_t id;
+    uint8_t frame[SYNCLINK_FRAME_SIZE(SYNCLINK_CMD_BODY_SIZE)];
+} synclink_pending_t;
+
+typedef struct {
+    synclink_config_t cfg;
+    synclink_decoder_t decoder;
+#if SYNCLINK_MAX_PENDING
+    synclink_pending_t pending[SYNCLINK_MAX_PENDING];
+    uint32_t next_request;
+    uint8_t pending_count;
+    bool polling;
+#endif
+#if SYNCLINK_ENABLE_CMD_RX
+    uint32_t newest;
+    struct { uint16_t checksum; uint8_t id, status; } history[SYNCLINK_CMD_WINDOW];
+#endif
 } synclink_t;
 
-/* 初始化实例。transport.write/now_ms 必须非空。cfg 可为 NULL（全部回调置空） */
-int synclink_init(synclink_t *sl, const synclink_config_t *cfg,
-                  const synclink_transport_t *transport);
+/* 初始化复制配置，借用字段表。所有函数成功返回 SYNCLINK_OK，失败返回负值。 */
+int synclink_init(synclink_t *sl, const synclink_config_t *cfg);
+const char *synclink_strerror(int status);
 
-/**
- * 登记字段。
- * @param max_len STRING 类型的缓冲容量（含 '\0'），定长类型传 0。
- * @return SYNCLINK_OK 或 SYNCLINK_ERR_FULL/DUP_ID/RANGE/NULL
- */
-int synclink_register_field(synclink_t *sl, uint8_t id, synclink_dtype_t dtype,
-                            void *ptr, uint8_t max_len);
-
-/* 打包单个字段为 DATA 帧并发送 */
+/* 只发送允许发布的字段。批量调用只发一帧，容量不足或字段无效时不写串口。 */
 int synclink_send_field(synclink_t *sl, uint8_t id);
-
-/* 打包所有已登记字段为一个 DATA 帧并发送（全量同步/心跳） */
+int synclink_send_fields(synclink_t *sl, const uint8_t *ids, size_t count);
 int synclink_send_all(synclink_t *sl);
 
-/**
- * 下发一条命令（命令发起端）。登记到 pending 表，靠 ACK+重传保证可靠。
- * @param val/len 命令值；STRING 时 len 为字符串长度（不含 '\0'），定长类型 len 须与类型匹配
- * @return >=0 为分配的 seq；<0 为 SYNCLINK_ERR_*
- */
-int synclink_send_command(synclink_t *sl, uint8_t id, synclink_dtype_t dtype,
-                          const void *val, uint8_t len);
+/* 成功即首发已交给 write，最终结果由 on_result 通知。request 可传 NULL。 */
+int synclink_send_command(synclink_t *sl, synclink_command_t cmd, uint32_t *request);
+size_t synclink_pending_count(const synclink_t *sl);
+int synclink_poll(synclink_t *sl);
 
-/* 喂入串口收到的字节，驱动解析与分发 */
-void synclink_feed(synclink_t *sl, const uint8_t *data, uint16_t len);
-
-/* 周期调用：检查 pending 命令超时并重传，重传耗尽触发 on_cmd_fail */
-void synclink_poll(synclink_t *sl);
-
-/* 返回在途（未确认）命令数量。用于测试/诊断 */
-uint8_t synclink_pending_count(const synclink_t *sl);
-
-/* 工具：返回某 DTYPE 的固定字节宽度；STRING 返回 0（变长） */
-uint8_t synclink_dtype_size(synclink_dtype_t dtype);
+/* 消费全部输入，返回本批第一处错误。reset_rx 只丢弃半帧，保留去重记录。 */
+int synclink_feed(synclink_t *sl, const uint8_t *data, size_t len);
+void synclink_reset_rx(synclink_t *sl);
 
 #ifdef __cplusplus
 }
 #endif
-
-#endif /* SYNCLINK_H */
+#endif
