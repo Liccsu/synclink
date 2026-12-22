@@ -99,6 +99,7 @@ if(SYNCLINK_INSTALL)
     include(CMakePackageConfigHelpers)
     set(config_dir "${CMAKE_INSTALL_LIBDIR}/cmake/synclink")
     install(TARGETS synclink EXPORT synclinkTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+    install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/synclink)
     install(DIRECTORY src/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} FILES_MATCHING
             PATTERN "*.h" PATTERN "synclink_internal.h" EXCLUDE)
     install(EXPORT synclinkTargets NAMESPACE synclink:: FILE synclinkConfig.cmake

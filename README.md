@@ -31,7 +31,7 @@ ctest --test-dir build --output-on-failure
 将本仓库作为子目录引入。默认只编译库，不改变父工程的编译选项。
 
 ```cmake
-add_subdirectory(synclink-for-cent)
+add_subdirectory(synclink)
 target_link_libraries(my_firmware PRIVATE synclink::synclink)
 ```
 
@@ -116,3 +116,7 @@ ctest --test-dir build-data --output-on-failure
 ```
 
 自定义容量时，默认只运行适配当前配置的边界测试。所有编译单元必须使用同一份配置。可选项、栈预算和测量方法见[资源与性能](docs/performance.md)。
+
+## 许可证
+
+SyncLink 采用 [MIT + NO CLAUDE 许可证（MITNC-1.0）](LICENSE)。除第 2 条列明的 Anthropic 及相关主体外，使用者可在遵守许可条件的前提下使用、修改、分发和商用本项目。再分发时请保留版权声明和许可文本，并遵守第 2 条对衍生作品的限制。
