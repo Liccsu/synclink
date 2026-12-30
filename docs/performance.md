@@ -156,6 +156,14 @@ cmake --build build-bench --target synclink_bench synclink_multi_bench --config 
 
 默认 CTest 套件覆盖配置诊断、字段绑定、单链路合并、协议向量、分片和重同步、权限、时钟和请求号回绕、去重窗口参考模型、重传、最大容量及多链路短写。自定义全局资源宏时只运行适配该组合的测试。仅关闭管理层时仍运行完整核心套件。
 
+在 Linux 上还可以用[系统字节流联调测试](../tests/test_streams.c)。伪终端和本地套接字各传输 10000 帧，分片大小不同。第二路同时发起 100 条命令，每次丢弃首次 ACK，逐条检查只写回一次、只报告一次结果，并检查静默超时。测试不需要实体硬件。
+
+```sh
+mkdir -p build
+cc -std=c99 -O2 -Isrc src/*.c tests/test_streams.c -lutil -o build/streams
+./build/streams
+```
+
 [CI](../.github/workflows/ci.yml)还包括文档代码编译、无效声明检查、Studio 与 C99 互测、严格 C99、ASan、UBSan、QEMU 大端测试和安装包调用。可用带 libFuzzer 的 Clang 进一步检查[随机输入分片](../tests/fuzz_feed.c)与[多链路随机投递](../tests/fuzz_manager.c)。
 
 ```sh

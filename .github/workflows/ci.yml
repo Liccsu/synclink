@@ -67,6 +67,10 @@ jobs:
             CC="$cc" sh tests/abi.sh
             CC="$cc" node tests/studio.cjs
           done
+      - name: Two system byte streams with lost acknowledgments
+        run: |
+          cc -std=c99 -O2 -Wall -Wextra -Werror -Wconversion -Isrc src/*.c tests/test_streams.c -lutil -o streams
+          ./streams
       - name: Studio UI and Web Serial mock
         run: |
           npm install --prefix "$RUNNER_TEMP/studio" --no-audit --no-fund --ignore-scripts jsdom@26.1.0
