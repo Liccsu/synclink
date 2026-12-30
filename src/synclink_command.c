@@ -18,7 +18,7 @@ synclink_command_t synclink_string(uint8_t id, const char *value)
     return cmd;
 }
 
-#if SYNCLINK_MAX_PENDING || SYNCLINK_ENABLE_CMD_RX
+#if SYNCLINK_ENABLE_CMD_TX || SYNCLINK_ENABLE_CMD_RX
 static uint32_t read_request(const uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -33,8 +33,8 @@ static void write_request(uint8_t *p, uint32_t request)
 }
 #endif
 
-#if SYNCLINK_MAX_PENDING
-static int command_tlv(const synclink_command_t *cmd, sl_tlv_t *tlv)
+#if SYNCLINK_ENABLE_CMD_TX
+static int command_tlv(const synclink_command_t *cmd, uint8_t limit, sl_tlv_t *tlv)
 {
     tlv->id = cmd->id;
     tlv->type = (uint8_t)cmd->type;
@@ -44,7 +44,7 @@ static int command_tlv(const synclink_command_t *cmd, sl_tlv_t *tlv)
         if (!tlv->data) {
             return SYNCLINK_ERR_ARGUMENT;
         }
-        if (len > SYNCLINK_MAX_VALUE_SIZE ||
+        if (len > limit ||
             (cmd->type == SYNCLINK_STRING ? memchr(tlv->data, 0, len) != NULL : len == 0)) {
             return SYNCLINK_ERR_RANGE;
         }
@@ -65,13 +65,13 @@ static int command_tlv(const synclink_command_t *cmd, sl_tlv_t *tlv)
 static synclink_pending_t *free_slot(synclink_t *sl)
 {
     synclink_pending_t *slot = NULL;
-    for (size_t i = 0; i < SYNCLINK_MAX_PENDING; ++i) {
-        synclink_pending_t *p = &sl->pending[i];
+    for (size_t i = 0; i < sl->storage->slots; ++i) {
+        synclink_pending_t *p = &sl->storage->pending[i];
         if (!p->request) {
             if (!slot) {
                 slot = p;
             }
-        } else if ((uint32_t)(sl->next_request - p->request) >= SYNCLINK_CMD_WINDOW) {
+        } else if ((uint32_t)(sl->state.next_request - p->request) >= sl->state.cfg.peer_window) {
             /* 即使有空槽，也不能让待重传的请求滑出对端去重窗口。 */
             return NULL;
         }
@@ -81,14 +81,23 @@ static synclink_pending_t *free_slot(synclink_t *sl)
 
 int synclink_send_command(synclink_t *sl, synclink_command_t cmd, uint32_t *request)
 {
-    if (!sl || !sl->cfg.write) {
+    if (!sl_ready(sl)) {
         return SYNCLINK_ERR_ARGUMENT;
     }
-    if (!sl->cfg.now_ms) {
+    if (!sl->storage->slots) {
+        return SYNCLINK_ERR_DISABLED;
+    }
+    if (sl->state.sending) {
+        return SYNCLINK_ERR_BUSY;
+    }
+    if (!sl->state.cfg.write) {
+        return SYNCLINK_ERR_ARGUMENT;
+    }
+    if (!sl->state.cfg.now_ms) {
         return SYNCLINK_ERR_CLOCK;
     }
     sl_tlv_t tlv;
-    int rc = command_tlv(&cmd, &tlv);
+    int rc = command_tlv(&cmd, sl->storage->value_size, &tlv);
     if (rc != SYNCLINK_OK) {
         return rc;
     }
@@ -96,30 +105,34 @@ int synclink_send_command(synclink_t *sl, synclink_command_t cmd, uint32_t *requ
     if (!p) {
         return SYNCLINK_ERR_FULL;
     }
-    uint32_t seq = sl->next_request;
-    uint8_t *body = p->frame + SYNCLINK_BODY_OFFSET(SYNCLINK_CMD_BODY_SIZE);
+    uint32_t seq = sl->state.next_request;
+    size_t capacity = SYNCLINK_CMD_BODY_SIZE_FOR(sl->storage->value_size);
+    size_t stride = SYNCLINK_FRAME_SIZE(capacity);
+    size_t index = (size_t)(p - sl->storage->pending);
+    uint8_t *frame = sl->storage->frames + index * stride;
+    uint8_t *body = frame + SYNCLINK_BODY_OFFSET(capacity);
     write_request(body, seq);
     sl_write_tlv(body + 4, &tlv);
     size_t len;
-    rc = synclink_encode_frame(p->frame, sizeof(p->frame), SYNCLINK_FRAME_CMD,
+    rc = synclink_encode_frame(frame, stride, SYNCLINK_FRAME_CMD,
                                body, 4 + sl_tlv_size(tlv.len), &len);
     if (rc != SYNCLINK_OK) {
         return rc;
     }
 
     /* 先登记再写出，允许传输层立即送回 ACK。请求号 0 保留给空槽。 */
-    sl->next_request = seq == UINT32_MAX ? 1 : seq + 1;
+    sl->state.next_request = seq == UINT32_MAX ? 1 : seq + 1;
     p->id = cmd.id;
     p->len = (uint16_t)len;
     p->retries = 0;
-    p->sent_ms = sl->cfg.now_ms(sl->cfg.user);
+    p->sent_ms = sl->state.cfg.now_ms(sl->state.cfg.user);
     p->request = seq;
-    ++sl->pending_count;
-    rc = sl_write(sl, p->frame, len);
+    ++sl->state.pending_count;
+    rc = sl_write(sl, frame, len);
     if (rc != SYNCLINK_OK) {
         if (p->request == seq) {
             p->request = 0;
-            --sl->pending_count;
+            --sl->state.pending_count;
         }
         return rc;
     }
@@ -133,9 +146,9 @@ static void complete(synclink_t *sl, synclink_pending_t *p, int status)
 {
     uint32_t request = p->request;
     p->request = 0;
-    --sl->pending_count;
-    if (sl->cfg.on_result) {
-        sl->cfg.on_result(sl->cfg.user, request, p->id, status);
+    --sl->state.pending_count;
+    if (sl->state.cfg.on_result) {
+        sl->state.cfg.on_result(sl->state.cfg.user, request, p->id, status);
     }
 }
 
@@ -145,9 +158,9 @@ int sl_handle_ack(synclink_t *sl, const uint8_t *body, size_t len)
         return SYNCLINK_ERR_FRAME;
     }
     uint32_t request = read_request(body);
-    for (size_t i = 0; i < SYNCLINK_MAX_PENDING; ++i) {
-        if (sl->pending[i].request == request) {
-            complete(sl, &sl->pending[i], -(int)body[4]);
+    for (size_t i = 0; i < sl->storage->slots; ++i) {
+        if (sl->storage->pending[i].request == request) {
+            complete(sl, &sl->storage->pending[i], -(int)body[4]);
             break;
         }
     }
@@ -156,44 +169,43 @@ int sl_handle_ack(synclink_t *sl, const uint8_t *body, size_t len)
 
 size_t synclink_pending_count(const synclink_t *sl)
 {
-    return sl ? sl->pending_count : 0;
+    return sl_ready(sl) ? sl->state.pending_count : 0;
 }
 
 int synclink_poll(synclink_t *sl)
 {
-    if (!sl) {
+    if (!sl_ready(sl)) {
         return SYNCLINK_ERR_ARGUMENT;
     }
-    if (sl->polling || sl->decoder.active) {
+    if (sl->state.polling || sl->state.decoder.active || sl->state.sending) {
         return SYNCLINK_ERR_BUSY;
     }
-    if (!sl->pending_count) {
+    if (!sl->state.pending_count) {
         return SYNCLINK_OK;
     }
-    sl->polling = true;
-    uint32_t next = sl->next_request;
-    uint32_t now = sl->cfg.now_ms(sl->cfg.user);
+    sl->state.polling = true;
+    uint32_t next = sl->state.next_request;
+    uint32_t now = sl->state.cfg.now_ms(sl->state.cfg.user);
     int result = SYNCLINK_OK;
-    for (size_t i = 0; i < SYNCLINK_MAX_PENDING; ++i) {
-        synclink_pending_t *p = &sl->pending[i];
+    for (size_t i = 0; i < sl->storage->slots; ++i) {
+        synclink_pending_t *p = &sl->storage->pending[i];
         /* 回调可能登记新请求，其发送时刻可能晚于本轮 now。 */
         if (!p->request || (uint32_t)(p->request - next) < UINT32_C(0x80000000) ||
-            (uint32_t)(now - p->sent_ms) < SYNCLINK_CMD_ACK_TIMEOUT_MS) {
+            (uint32_t)(now - p->sent_ms) < sl->state.cfg.ack_timeout_ms) {
             continue;
         }
-#if SYNCLINK_CMD_MAX_RETRIES
-        if (p->retries < SYNCLINK_CMD_MAX_RETRIES) {
+        if (p->retries + 1u < sl->state.cfg.max_attempts) {
             ++p->retries;
             p->sent_ms = now;
-            if (sl_write(sl, p->frame, p->len) != SYNCLINK_OK) {
+            const uint8_t *frame = sl->storage->frames + i * SYNCLINK_SLOT_SIZE(sl->storage->value_size);
+            if (sl_write(sl, frame, p->len) != SYNCLINK_OK) {
                 result = SYNCLINK_ERR_TX;
             }
             continue;
         }
-#endif
         complete(sl, p, SYNCLINK_ERR_TIMEOUT);
     }
-    sl->polling = false;
+    sl->state.polling = false;
     return result;
 }
 #else
@@ -203,7 +215,7 @@ int synclink_send_command(synclink_t *sl, synclink_command_t cmd, uint32_t *requ
     return SYNCLINK_ERR_DISABLED;
 }
 size_t synclink_pending_count(const synclink_t *sl) { (void)sl; return 0; }
-int synclink_poll(synclink_t *sl) { return sl ? SYNCLINK_OK : SYNCLINK_ERR_ARGUMENT; }
+int synclink_poll(synclink_t *sl) { return sl_ready(sl) ? SYNCLINK_OK : SYNCLINK_ERR_ARGUMENT; }
 #endif
 
 #if SYNCLINK_ENABLE_CMD_RX
@@ -213,14 +225,14 @@ static int apply_command(synclink_t *sl, const sl_tlv_t *tlv)
     if (!f) {
         return SYNCLINK_ERR_NOT_FOUND;
     }
-    if (!(f->access & SYNCLINK_WRITABLE)) {
+    if (!(sl_access(&sl->state.cfg, f) & SYNCLINK_WRITABLE)) {
         return SYNCLINK_ERR_ACCESS;
     }
     int rc = sl_validate(f, tlv);
     if (rc != SYNCLINK_OK) {
         return rc;
     }
-    if (sl->cfg.accept_command) {
+    if (sl->state.cfg.accept_command) {
         synclink_command_t cmd;
         cmd.id = f->id;
         cmd.type = (synclink_dtype_t)f->type;
@@ -230,7 +242,7 @@ static int apply_command(synclink_t *sl, const sl_tlv_t *tlv)
         } else {
             sl_copy_value(&cmd.value, tlv);
         }
-        if (!sl->cfg.accept_command(sl->cfg.user, &cmd)) {
+        if (!sl->state.cfg.accept_command(sl->state.cfg.user, &cmd)) {
             return SYNCLINK_ERR_REJECTED;
         }
     }
@@ -238,43 +250,59 @@ static int apply_command(synclink_t *sl, const sl_tlv_t *tlv)
     return SYNCLINK_OK;
 }
 
-/* history[0] 是最新请求。status=0 表示未见，其余为 ACK 字节加一。
- * 只记录结果，不缓存用户数据；每次重传都能重放原 ACK（包括拒绝）。 */
+/* history_head 指向最新请求。连续请求只复用一个位置，无需搬移整个窗口。
+ * status=0 表示未见，其余为 ACK 字节加一，包括之前被拒绝的结果。 */
 static int command_result(synclink_t *sl, uint32_t request, const sl_tlv_t *tlv, uint16_t checksum)
 {
-    uint32_t distance = request - sl->newest;
-    if (!sl->newest || (distance && distance < UINT32_C(0x80000000))) {
-        size_t shift = distance < SYNCLINK_CMD_WINDOW ? (size_t)distance : SYNCLINK_CMD_WINDOW;
-        if (shift < SYNCLINK_CMD_WINDOW) {
-            memmove(sl->history + shift, sl->history,
-                    (SYNCLINK_CMD_WINDOW - shift) * sizeof(sl->history[0]));
+    const size_t window = sl->storage->window;
+    synclink_record_t *history = sl->storage->history;
+    size_t head = sl->state.history_head;
+    uint32_t distance = request - sl->state.newest;
+    if (!sl->state.newest) {
+        sl->state.newest = request;
+    } else if (distance && distance < UINT32_C(0x80000000)) {
+        if (distance >= window) {
+            memset(history, 0, window * sizeof(history[0]));
+            head = 0;
+        } else {
+            for (size_t i = 0; i < distance; ++i) {
+                head = head ? head - 1 : window - 1;
+                history[head].status = 0;
+            }
         }
-        memset(sl->history, 0, shift * sizeof(sl->history[0]));
-        sl->newest = request;
+        sl->state.history_head = (uint8_t)head;
+        sl->state.newest = request;
     }
 
-    uint32_t age = sl->newest - request;
-    if (age >= SYNCLINK_CMD_WINDOW) {
+    uint32_t age = sl->state.newest - request;
+    if (age >= window) {
         return SYNCLINK_ERR_STALE;
     }
-    if (sl->history[age].status) {
-        /* 对端重启后若复用旧请求号，不能把旧 ACK 当作新设置的成功确认。 */
-        if (sl->history[age].id != tlv->id || sl->history[age].checksum != checksum) {
+    size_t index = head + (size_t)age;
+    if (index >= window) {
+        index -= window;
+    }
+    synclink_record_t *record = &history[index];
+    if (record->status) {
+        /* 同号不同内容不能复用之前的成功确认。 */
+        if (record->id != tlv->id || record->checksum != checksum) {
             return SYNCLINK_ERR_STALE;
         }
-        return 1 - (int)sl->history[age].status;
+        return 1 - (int)record->status;
     }
-
-    /* 允许不同字段乱序到达，但不能用迟到的旧设置覆盖同字段的新设置。 */
-    for (size_t i = 0; i < age; ++i) {
-        if (sl->history[i].status && sl->history[i].id == tlv->id) {
+    /* 不同字段可乱序到达。禁止迟到的旧命令覆盖同字段的新设置。 */
+    while (head != index) {
+        if (history[head].status && history[head].id == tlv->id) {
             return SYNCLINK_ERR_STALE;
+        }
+        if (++head == window) {
+            head = 0;
         }
     }
     int status = apply_command(sl, tlv);
-    sl->history[age].checksum = checksum;
-    sl->history[age].id = tlv->id;
-    sl->history[age].status = (uint8_t)(1 - status);
+    record->checksum = checksum;
+    record->id = tlv->id;
+    record->status = (uint8_t)(1 - status);
     return status;
 }
 
@@ -288,7 +316,7 @@ int sl_handle_cmd(synclink_t *sl, const uint8_t *body, size_t len)
     if (nbytes < 0 || (size_t)nbytes != len - 4) {
         return SYNCLINK_ERR_FRAME;
     }
-    if (!sl->cfg.write) {
+    if (!sl->state.cfg.write) {
         return SYNCLINK_ERR_ACCESS;
     }
     uint32_t request = read_request(body);

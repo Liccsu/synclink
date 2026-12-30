@@ -1,63 +1,58 @@
-# 移植与排错
+# 接入与排错
 
-[返回首页](../README.md) · [协议](protocol.md) · [容量与性能](performance.md)
+[首页](../README.md) · [多链路](multi-link.md) · [线上协议](protocol.md) · [内存预算](performance.md) · [平台示例](../examples/README.md)
 
-## 选一种接入方式
+## 构建和依赖
 
-- **裸机、Keil、IAR 或 Makefile** 需要 C99、8 位字节、`stdint.h` 的定宽整数和常用 `string.h` 函数。编译 [src](../src) 中全部五个 C 文件，加入 `src` 头文件路径。C++ 调用方照常包含 `synclink.h`，库文件用 C 编译。
-- **CMake 源码依赖** 使用首页的 `add_subdirectory` 和 `synclink::synclink`。在引入库之前设置容量变量。子项目和交叉编译默认不构建测试、演示或安装规则。
-- **已安装的 CMake 包** 在库根目录执行下方命令，再在应用中使用 `find_package(synclink 2 CONFIG REQUIRED)` 和 `target_link_libraries(my_app PRIVATE synclink::synclink)`。配置应用时传 `-DCMAKE_PREFIX_PATH=/绝对路径/stage`。
-- **ESP-IDF** 将仓库放入 `components/synclink/`。组件注册通过根目录 CMake 完成，使用它的组件添加 `REQUIRES synclink`。自定义宏要在整个工程一致生效，例如在项目 CMake 调用 `project(...)` 后使用 `idf_build_set_property(COMPILE_DEFINITIONS "SYNCLINK_MAX_PENDING=2" APPEND)`。
+需要 C99、8 位字节、`stdint.h` 的定宽整数和常用 `string.h` 函数。核心不创建线程，不分配堆内存，也不直接调用任何硬件或系统 API。
+
+- **已有源码工程**可将 `src/` 设为头文件目录，编译 `synclink.c`、`synclink_codec.c`、`synclink_command.c`、`synclink_crc.c` 和 `synclink_status.c`。需要管理层时再加入 `synclink_manager.c`。只使用编解码器时只需 `synclink_codec.c` 和 `synclink_crc.c`。
+- **CMake 子项目**使用 `add_subdirectory(synclink)` 和 `target_link_libraries(my_app PRIVATE synclink::synclink)`。作为子项目或交叉编译时默认不构建示例、测试和安装规则。设置全局裁剪选项时，在引入子目录前完成设置。
+- **C++ 调用方**将库文件按 C 编译，直接包含头文件即可。C++11 可用 `synclink_config_t cfg{};` 后逐项赋值。`SYNCLINK_FIELDS` 和 `SYNCLINK_ACCESS` 使用 C99 指定初始化器，低于 C++20 时请分别设置指针和元素个数。参见[独立 C++ 调用方](../tests/consumer/main.cpp)。
+
+安装静态库和公共头文件，供其它工程使用。
 
 ```sh
 cmake -S . -B build-lib -DCMAKE_BUILD_TYPE=Release -DSYNCLINK_INSTALL=ON \
   -DSYNCLINK_BUILD_TESTS=OFF -DSYNCLINK_BUILD_EXAMPLES=OFF
 cmake --build build-lib --config Release
-cmake --install build-lib --config Release --prefix "$PWD/stage"
+cmake --install build-lib --config Release --prefix "$PWD/build-lib/stage"
 ```
 
-## UART 对接
+在调用方配置时传 `-DCMAKE_PREFIX_PATH=/绝对路径/build-lib/stage`，并使用以下两行。
 
-每条点对点链路分配一个 `synclink_t`。初始化时复制配置、借用字段描述表。表内容及其引用的存储和 `user` 必须保持有效，运行时不要改表或移动实例。初始化失败时先修复配置再使用。
-
-**发送** — `write` 同步接收完整帧。阻塞写完或复制到驱动队列后再返回。数据指针在返回后可能马上失效，不能直接交给异步 DMA。队列满时推荐整帧拒绝并返回 0。不要把负的驱动错误码强转成无符号长度。
-
-以 ESP-IDF 为例，在已安装好 UART 驱动的前提下可这样实现两个回调。
-
-```c
-#include "synclink.h"
-#include "driver/uart.h"
-#include "esp_timer.h"
-
-static size_t write_uart(void *user, const uint8_t *data, size_t len)
-{
-    (void)user;
-    int n = uart_write_bytes(UART_NUM_1, data, len);
-    return n > 0 ? (size_t)n : 0;
-}
-
-static uint32_t now_ms(void *user)
-{
-    (void)user;
-    return (uint32_t)(esp_timer_get_time() / 1000);
-}
+```cmake
+find_package(synclink 3 CONFIG REQUIRED)
+target_link_libraries(my_app PRIVATE synclink::synclink)
 ```
 
-GD32 可在 SysTick 里累加无符号毫秒计数，读取时确保原子性。发送回调先把一整帧复制到 UART TX 队列，随后由 DMA 非阻塞发送。示例中的 `gd32_setup` 和 `esp32_setup` 接收配置，使用方负责初始化真实外设、引脚、波特率、收发缓冲区和超时。
+## 生命周期
 
-**接收** — 中断/DMA 只收集字节。单个任务依次取出连续片段并调用 `synclink_feed`。长度使用驱动实际读到的字节数，不能使用 `strlen`。环形缓冲区跨尾部时分两次喂入即可。检测到溢出、UART 硬件错误或主动清空队列时，可调用 `synclink_reset_rx` 丢弃未完成帧。正常分片之间不要重置。
+1. 每条独立字节流用 `SYNCLINK_DEFINE(name)` 或[容量声明宏](performance.md)分配实例及其缓冲。宏定义的是静态对象。声明一次，后续传 `&name`。函数里的声明在多次调用之间仍是同一个实例。不要直接定义未绑定缓冲的 `synclink_t`，也不要复制、清零或移动已绑定的实例。
+2. 用 `SYNCLINK_FIELD` 注册本地变量的地址、宽度、ID、类型和允许的操作。变量及数组必须可写，表本身可放在只读存储中。初始化会复制配置，借用字段表、权限表和 `user` 指向的对象。这些对象须保持有效，运行期间不要改表。
+3. 检查 `synclink_init` 的返回值。只有成功才开始收发。失败的重新初始化不会替换原配置。成功的重新初始化会清空半帧、在途请求和去重历史，不会重写业务变量或为被清空的请求补发回调。
+4. 若仅丢失了输入字节，调用 `synclink_reset_rx` 丢弃半帧。正常分片之间无需重置。重启或重新建立会话前，先阅读[会话边界](protocol.md)。
 
-**命令** — 发起端在同一任务中周期调用 `synclink_poll`。默认超时 200 ms，建议每 10–20 ms 调用一次，先处理已到达的 ACK。超时应覆盖排队、线速、对端处理及往返时间。时钟允许 32 位毫秒自然回绕，不能倒退。没有在途请求时 `poll` 不读时钟。接收方的 `feed` 会同步调用 `write` 发 ACK。
+## 接入传输层
 
-### 回调约定
+**发送**时，`write(user, data, len)` 收到完整二进制帧。函数返回前必须同步写完或复制到发送队列。库会复用这段内存，异步操作不能保留 `data`。队列满时建议整帧拒绝并返回 0。任何非 `len` 的返回值都算短写。不要把驱动的负错误码直接转换成无符号长度。
 
-| 回调 | 时机及约束 |
+**接收**时，以实际收到的字节数调用 `synclink_feed`。输入可以是部分帧、完整帧或连续多帧。遇到环形队列的末尾可分两次喂入。不要用 `strlen` 处理线上数据。解析器会消费整批输入并返回第一个错误，后续有效帧仍会被处理。启用管理层在线检测时改用 `synclink_peer_feed`。
+
+**计时**只在发起命令、监测超时或周期心跳时需要。`now_ms(user)` 返回单调递增的 `uint32_t` 毫秒计数，允许自然回绕。默认 ACK 超时 200 ms 时，建议每 10–20 ms 处理一次轮询。先处理已到达的 ACK，再调用 `synclink_poll` 或管理层的 `synclink_process`。超时应覆盖排队、传输和对端处理时间。避免计时停顿或跨越完整的计数周期。
+
+## 回调和并发
+
+所有回调同步执行，沿用各自链路的 `user`。每个实例和共用的管理器应由一个执行上下文串行驱动。中断或异步完成通知只需将输入交给接收队列。跨任务共享业务变量时需由应用同步。
+
+| 回调 | 时机和约束 |
 | --- | --- |
-| `accept_command(user, cmd)` | 仅对有写权限且类型、长度合法的命令执行。返回 `true` 才写入。省略时默认接受有写权限的合法值。只做业务校验，避免外部副作用。 |
-| `on_update(user, id)` | 整帧 DATA 所有订阅值都已写入，按本端表顺序逐个通知。CMD 成功写入后也会通知。值即使与原来相同也会通知。 |
-| `on_result(user, request, id, status)` | 请求已从在途表移除时通知一次，结果可能是成功、对端拒绝或超时。直接内存回环时可能早于发送函数返回，优先使用回调参数里的请求号。 |
+| `accept_command(user, cmd)` | 通过权限、类型、长度检查后，写入前调用。返回 `true` 才写入。省略时默认接受合法值。只做业务校验。 |
+| `on_update(user, id)` | 整帧 DATA 所有订阅值已写入后，按本端表顺序通知。CMD 成功写入后也会通知。即使值相同也会通知。 |
+| `on_result(user, request, id, status)` | 收到有效 ACK 或最终超时时，从在途表移除请求后通知一次。直接内存回环时可能早于发送函数返回，请优先使用回调里的请求号。 |
+| `on_state(user, online)` | 仅在管理层开启在线检测并发生状态变化时调用。 |
 
-回调参数指向的临时数据仅在回调期间有效。一个实例不支持多线程并发访问。不要在接收回调中递归 `feed`、`poll` 或重新初始化同一实例。需要继续发送时，优先向主任务投递事件。同步回环示例仅用于演示，不应在中断上下文里处理业务回调。
+命令的字节指针等临时数据仅在对应调用期间有效。回调中不要递归驱动同一实例或重新初始化它。同步回环可以在 `write` 中向对端投递并接收即时 ACK。要继续发送，优先标记待发布字段或将操作交给下一轮主循环。
 
 ## 字段和命令速查
 
@@ -78,10 +73,12 @@ GD32 可在 SysTick 里累加无符号毫秒计数，读取时确保原子性。
 
 | 现象 | 优先检查 |
 | --- | --- |
-| 初始化失败 | 打印 `synclink_strerror(rc)`。确认 ID 唯一、宽度匹配、字符串数组有 NUL 空间，发布和命令接收端提供了 `write`。 |
-| 能收到字节但镜像不更新 | 双端都使用 v2，ID 和类型一致，权限为发布和订阅。检查 `feed` 的首个错误，以及接收队列是否溢出。 |
-| `SYNCLINK_ERR_OVERFLOW` | 对照[正文预算](performance.md)增大容量，或用 `synclink_send_fields` 分批。跨帧没有事务保证。 |
-| `SYNCLINK_ERR_TX` | 检查队列余量、DMA 缓冲区所有权和驱动返回值。首发失败不会进入重传，重传短写仍消耗一次重试。 |
-| `SYNCLINK_ERR_FULL` | 检查 `synclink_pending_count`、ACK 和轮询。即使有空槽，最老的在途请求也不能被挤出窗口。 |
-| `SYNCLINK_ERR_TIMEOUT` / `SYNCLINK_ERR_STALE` | 先回读设备状态，再检查时钟、双向通路、重启和请求号复用。 |
-| `SYNCLINK_ERR_BUSY` | 避免从回调递归驱动同一实例，改为排队交给主循环。 |
+| 初始化失败 | 用 `synclink_strerror(rc)` 查看错误。确认使用声明宏、字段 ID 唯一、宽度匹配、权限没有越界，发布或接收命令时已提供 `write`。 |
+| 收到字节但变量未更新 | 核对输入来源、协议版本、ID、类型、订阅权限和每批 `feed` 的返回值。共用表时也要检查该链路的权限表。 |
+| `SYNCLINK_ERR_OVERFLOW` | 按[正文预算](performance.md)检查双端容量。单字段必须能独立装入一帧。 |
+| `SYNCLINK_ERR_TX` | 检查队列余量、缓冲区所有权和驱动返回值。命令首发失败不登记重传，重传短写仍消耗一次尝试。 |
+| `SYNCLINK_ERR_FULL` | 查看 `synclink_pending_count`、ACK 和轮询。即使有空槽，最老的在途请求也不能被挤出对端去重窗口。 |
+| `SYNCLINK_ERR_DISABLED` | 检查本实例收发容量、在途数、去重窗口，以及构建时是否裁掉命令功能。 |
+| `SYNCLINK_ERR_TIMEOUT` 或 `SYNCLINK_ERR_STALE` | 先回读实际值，再检查时钟、双向通路、窗口、请求号复用和重启。 |
+| `SYNCLINK_ERR_BUSY` | 检查是否从回调递归调用了发送、接收、轮询或管理操作。 |
+| `online` 一直为假 | 检查 `offline_ms`、`now_ms` 和 `synclink_peer_feed`，确认对端定期向本端发送有效帧。 |

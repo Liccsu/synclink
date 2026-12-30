@@ -1,31 +1,39 @@
-/* 全部编译单元必须使用相同的配置。可通过 -D 或 CMake 覆盖。 */
+/* 以下是 SYNCLINK_DEFINE 的默认值。每条链路也可单独选用其它容量。 */
 #ifndef SYNCLINK_CONFIG_H
 #define SYNCLINK_CONFIG_H
 
-/* DATA 发送、所有帧接收的正文上限。单字段发送和 CMD/ACK 使用更小的缓冲。 */
+/* DATA 发送、所有帧接收的正文上限。CMD/ACK 使用独立的发送缓冲。 */
 #ifndef SYNCLINK_TX_PAYLOAD_SIZE
-#define SYNCLINK_TX_PAYLOAD_SIZE 512
+#define SYNCLINK_TX_PAYLOAD_SIZE 128
 #endif
 #ifndef SYNCLINK_RX_PAYLOAD_SIZE
-#define SYNCLINK_RX_PAYLOAD_SIZE 512
+#define SYNCLINK_RX_PAYLOAD_SIZE 128
 #endif
 
 /* 单个值的字节数上限，字符串不计尾部 NUL。 */
 #ifndef SYNCLINK_MAX_VALUE_SIZE
-#define SYNCLINK_MAX_VALUE_SIZE 64
+#define SYNCLINK_MAX_VALUE_SIZE 32
 #endif
 
-/* 置 0 可分别裁掉命令发送端（含重传缓冲）、接收端（含去重记录）。 */
+/* 两个开关分别裁剪整个库的命令发送和接收代码。仅裁掉某条链路的
+ * 缓冲时，在声明该链路时把对应的在途数或接收窗口设为 0。 */
+#ifndef SYNCLINK_ENABLE_CMD_TX
+#define SYNCLINK_ENABLE_CMD_TX 1
+#endif
 #ifndef SYNCLINK_MAX_PENDING
-#define SYNCLINK_MAX_PENDING 4
+#if SYNCLINK_ENABLE_CMD_TX
+#define SYNCLINK_MAX_PENDING 2
+#else
+#define SYNCLINK_MAX_PENDING 0
+#endif
 #endif
 #ifndef SYNCLINK_ENABLE_CMD_RX
 #define SYNCLINK_ENABLE_CMD_RX 1
 #endif
 
-/* 两端使用相同的请求号窗口。窗口内可乱序，过期命令不会被执行。 */
+/* 默认去重窗口。发送端可用配置项 peer_window 指定该链路的对端窗口。 */
 #ifndef SYNCLINK_CMD_WINDOW
-#define SYNCLINK_CMD_WINDOW 16
+#define SYNCLINK_CMD_WINDOW 8
 #endif
 #ifndef SYNCLINK_CMD_ACK_TIMEOUT_MS
 #define SYNCLINK_CMD_ACK_TIMEOUT_MS 200
@@ -43,6 +51,12 @@
 #endif
 #if SYNCLINK_MAX_VALUE_SIZE < 8 || SYNCLINK_MAX_VALUE_SIZE > 255
 #error "SYNCLINK_MAX_VALUE_SIZE must be 8..255"
+#endif
+#if SYNCLINK_ENABLE_CMD_TX != 0 && SYNCLINK_ENABLE_CMD_TX != 1
+#error "SYNCLINK_ENABLE_CMD_TX must be 0 or 1"
+#endif
+#if SYNCLINK_MAX_PENDING && !SYNCLINK_ENABLE_CMD_TX
+#error "SYNCLINK_MAX_PENDING must be zero when command transmission is disabled"
 #endif
 #if SYNCLINK_ENABLE_CMD_RX != 0 && SYNCLINK_ENABLE_CMD_RX != 1
 #error "SYNCLINK_ENABLE_CMD_RX must be 0 or 1"

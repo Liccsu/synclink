@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.10)
+project(synclink_consumer LANGUAGES CXX)
+find_package(synclink 3 CONFIG REQUIRED)
+add_executable(consumer main.cpp)
+target_compile_features(consumer PRIVATE cxx_std_11)
+target_link_libraries(consumer PRIVATE synclink::synclink)
+enable_testing()
+add_test(NAME installed_package COMMAND consumer)

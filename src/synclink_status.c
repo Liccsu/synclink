@@ -20,8 +20,9 @@ const char *synclink_strerror(int status)
     case SYNCLINK_ERR_FRAME:     return "malformed frame";
     case SYNCLINK_ERR_CRC:       return "CRC mismatch";
     case SYNCLINK_ERR_CLOCK:     return "missing now_ms callback";
-    case SYNCLINK_ERR_DISABLED:  return "feature disabled at build time";
-    case SYNCLINK_ERR_BUSY:      return "recursive feed or poll";
+    case SYNCLINK_ERR_DISABLED:  return "feature disabled for this link or build";
+    case SYNCLINK_ERR_BUSY:      return "operation already in progress";
+    case SYNCLINK_ERR_DUP_LINK:  return "duplicate link";
     default:                     return "unknown status";
     }
 }

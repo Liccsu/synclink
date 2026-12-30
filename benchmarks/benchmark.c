@@ -1,11 +1,12 @@
-/* 主机微基准。使用虚拟串口的一次复制，不包含实际 UART 等待时间。 */
+/* 主机微基准。发送回调复制一次，不包含实际传输等待时间。 */
 #include "synclink.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
-static uint8_t frame[SYNCLINK_FRAME_SIZE(SYNCLINK_TX_PAYLOAD_SIZE)];
+#define PAYLOAD 192
+static uint8_t frame[SYNCLINK_FRAME_SIZE(PAYLOAD)];
 static size_t frame_len;
 
 static size_t write_frame(void *user, const uint8_t *data, size_t len)
@@ -18,7 +19,8 @@ static size_t write_frame(void *user, const uint8_t *data, size_t len)
 
 static void run(size_t count)
 {
-    synclink_t a, b;
+    SYNCLINK_DEFINE_DATA(a, PAYLOAD, 0);
+    SYNCLINK_DEFINE_DATA(b, 0, PAYLOAD);
     uint32_t source[32], mirror[32] = {0};
     synclink_field_t tx[32], rx[32];
     for (size_t i = 0; i < count; ++i) {
@@ -60,7 +62,10 @@ static void run(size_t count)
 
 int main(void)
 {
-    printf("instance %zu bytes, field %zu bytes\n", sizeof(synclink_t), sizeof(synclink_field_t));
+    SYNCLINK_DEFINE(normal);
+    SYNCLINK_DEFINE_DATA(data, 64, 64);
+    printf("default %zu bytes, data(64,64) %zu bytes, field %zu bytes\n",
+           synclink_ram_size(&normal), synclink_ram_size(&data), sizeof(synclink_field_t));
     run(1);
     run(8);
     run(32);

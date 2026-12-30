@@ -1,7 +1,7 @@
 #include "fixture.h"
 
 typedef struct {
-    synclink_t client, server;
+    synclink_t *client, *server;
     port_t tx, rx;
     uint32_t speed;
     uint8_t flag;
@@ -30,9 +30,12 @@ static void on_result(void *user, uint32_t request, uint8_t id, int status)
     port->id = id;
 }
 
-static void setup(test_ctx_t *ctx, pair_t *p, uint32_t first)
+static void setup_with_client(test_ctx_t *ctx, pair_t *p, uint32_t first, synclink_t *client)
 {
+    SYNCLINK_DEFINE(server);
     memset(p, 0, sizeof(*p));
+    p->client = client;
+    p->server = &server;
     p->fields[0] = (synclink_field_t)SYNCLINK_FIELD(4, SYNCLINK_U32, p->speed, SYNCLINK_WRITABLE);
     p->fields[1] = (synclink_field_t)SYNCLINK_FIELD(2, SYNCLINK_BOOL, p->flag, SYNCLINK_WRITABLE);
     p->fields[2] = (synclink_field_t)SYNCLINK_FIELD(3, SYNCLINK_I16, p->temp, SYNCLINK_PUBLISH);
@@ -43,24 +46,30 @@ static void setup(test_ctx_t *ctx, pair_t *p, uint32_t first)
     synclink_config_t rx = {.user = &p->rx, .write = capture_write, .fields = p->fields,
                             .field_count = SYNCLINK_COUNT_OF(p->fields), .on_update = on_update,
                             .accept_command = validate};
-    CHECK_EQ_INT(ctx, synclink_init(&p->client, &tx), 0);
-    CHECK_EQ_INT(ctx, synclink_init(&p->server, &rx), 0);
+    CHECK_EQ_INT(ctx, synclink_init(p->client, &tx), 0);
+    CHECK_EQ_INT(ctx, synclink_init(p->server, &rx), 0);
+}
+
+static void setup(test_ctx_t *ctx, pair_t *p, uint32_t first)
+{
+    SYNCLINK_DEFINE(client);
+    setup_with_client(ctx, p, first, &client);
 }
 
 static void roundtrip(test_ctx_t *ctx, pair_t *p, synclink_command_t cmd, int status)
 {
     uint32_t request = 0;
     unsigned results = p->tx.results;
-    CHECK_EQ_INT(ctx, synclink_send_command(&p->client, cmd, &request), 0);
+    CHECK_EQ_INT(ctx, synclink_send_command(p->client, cmd, &request), 0);
     CHECK(ctx, request != 0);
-    CHECK_EQ_INT(ctx, synclink_pending_count(&p->client), 1);
-    CHECK_EQ_INT(ctx, deliver(&p->server, &p->tx.sent), 0);
-    CHECK_EQ_INT(ctx, deliver(&p->client, &p->rx.sent), 0);
+    CHECK_EQ_INT(ctx, synclink_pending_count(p->client), 1);
+    CHECK_EQ_INT(ctx, deliver(p->server, &p->tx.sent), 0);
+    CHECK_EQ_INT(ctx, deliver(p->client, &p->rx.sent), 0);
     CHECK_EQ_INT(ctx, p->tx.request, request);
     CHECK_EQ_INT(ctx, p->tx.results, results + 1);
     CHECK_EQ_INT(ctx, p->tx.id, cmd.id);
     CHECK_EQ_INT(ctx, p->tx.result, status);
-    CHECK_EQ_INT(ctx, synclink_pending_count(&p->client), 0);
+    CHECK_EQ_INT(ctx, synclink_pending_count(p->client), 0);
 }
 
 static void test_command_types(test_ctx_t *ctx)
@@ -103,60 +112,61 @@ static void test_lost_ack(test_ctx_t *ctx)
         p.tx.now = UINT32_MAX - 5;
         p.rx.reject = reject != 0;
         p.rx.short_write = true;
-        CHECK_EQ_INT(ctx, synclink_send_command(&p.client, synclink_u32(4, 200), NULL), 0);
+        CHECK_EQ_INT(ctx, synclink_send_command(p.client, synclink_u32(4, 200), NULL), 0);
         packet_t original = p.tx.sent;
-        CHECK_EQ_INT(ctx, deliver(&p.server, &original), SYNCLINK_ERR_TX);
+        CHECK_EQ_INT(ctx, deliver(p.server, &original), SYNCLINK_ERR_TX);
         packet_t original_ack = p.rx.sent;
         p.rx.reject = !p.rx.reject;
         p.rx.short_write = false;
         p.tx.now += SYNCLINK_CMD_ACK_TIMEOUT_MS - 1;
-        CHECK_EQ_INT(ctx, synclink_poll(&p.client), SYNCLINK_OK);
+        CHECK_EQ_INT(ctx, synclink_poll(p.client), SYNCLINK_OK);
         CHECK_EQ_INT(ctx, p.tx.writes, 1);
         ++p.tx.now;
-        CHECK_EQ_INT(ctx, synclink_poll(&p.client), SYNCLINK_OK);
+        CHECK_EQ_INT(ctx, synclink_poll(p.client), SYNCLINK_OK);
         CHECK_EQ_INT(ctx, p.tx.writes, 2);
         CHECK(ctx, !memcmp(original.data, p.tx.sent.data, original.len));
-        synclink_reset_rx(&p.server);
-        CHECK_EQ_INT(ctx, deliver(&p.server, &p.tx.sent), 0);
+        synclink_reset_rx(p.server);
+        CHECK_EQ_INT(ctx, deliver(p.server, &p.tx.sent), 0);
         CHECK(ctx, !memcmp(original_ack.data, p.rx.sent.data, original_ack.len));
         CHECK_EQ_INT(ctx, p.rx.validations, 1);
         CHECK_EQ_INT(ctx, p.rx.updates, reject ? 0 : 1);
         CHECK_EQ_INT(ctx, p.speed, reject ? 0 : 200);
-        CHECK_EQ_INT(ctx, deliver(&p.client, &p.rx.sent), 0);
-        CHECK_EQ_INT(ctx, deliver(&p.client, &p.rx.sent), 0);
+        CHECK_EQ_INT(ctx, deliver(p.client, &p.rx.sent), 0);
+        CHECK_EQ_INT(ctx, deliver(p.client, &p.rx.sent), 0);
         CHECK_EQ_INT(ctx, p.tx.results, 1);
         CHECK_EQ_INT(ctx, p.tx.result, reject ? SYNCLINK_ERR_REJECTED : SYNCLINK_OK);
-        CHECK_EQ_INT(ctx, synclink_pending_count(&p.client), 0);
+        CHECK_EQ_INT(ctx, synclink_pending_count(p.client), 0);
     }
 }
 
 static void test_out_of_order(test_ctx_t *ctx)
 {
     pair_t p;
-    setup(ctx, &p, UINT32_MAX - 1);
+    SYNCLINK_DEFINE_CUSTOM(client, 0, 5, 8, 3, 0);
+    setup_with_client(ctx, &p, UINT32_MAX - 1, &client);
     packet_t packets[3];
     const synclink_command_t cmds[] = {synclink_u32(4, 200), synclink_bool(2, true),
                                        synclink_u32(4, 400)};
     const uint32_t requests[] = {UINT32_MAX - 1, UINT32_MAX, 1};
     for (size_t i = 0; i < 3; ++i) {
         uint32_t request = 0;
-        CHECK_EQ_INT(ctx, synclink_send_command(&p.client, cmds[i], &request), 0);
+        CHECK_EQ_INT(ctx, synclink_send_command(p.client, cmds[i], &request), 0);
         CHECK_EQ_INT(ctx, request, requests[i]);
         packets[i] = p.tx.sent;
     }
-    CHECK_EQ_INT(ctx, synclink_pending_count(&p.client), 3);
+    CHECK_EQ_INT(ctx, synclink_pending_count(p.client), 3);
     for (int i = 2; i >= 0; --i) {
-        CHECK_EQ_INT(ctx, deliver(&p.server, &packets[i]), 0);
-        CHECK_EQ_INT(ctx, deliver(&p.client, &p.rx.sent), 0);
+        CHECK_EQ_INT(ctx, deliver(p.server, &packets[i]), 0);
+        CHECK_EQ_INT(ctx, deliver(p.client, &p.rx.sent), 0);
         CHECK_EQ_INT(ctx, p.tx.request, requests[i]);
         CHECK_EQ_INT(ctx, p.tx.result, i == 0 ? SYNCLINK_ERR_STALE : SYNCLINK_OK);
     }
     CHECK(ctx, p.speed == 400 && p.flag && p.rx.validations == 2);
-    CHECK_EQ_INT(ctx, synclink_pending_count(&p.client), 0);
+    CHECK_EQ_INT(ctx, synclink_pending_count(p.client), 0);
     for (unsigned i = 0; i < SYNCLINK_CMD_WINDOW; ++i) {
         roundtrip(ctx, &p, synclink_u32(4, i), 0);
     }
-    CHECK_EQ_INT(ctx, deliver(&p.server, &packets[2]), 0);
+    CHECK_EQ_INT(ctx, deliver(p.server, &packets[2]), 0);
     CHECK_EQ_INT(ctx, p.speed, SYNCLINK_CMD_WINDOW - 1);
     CHECK_EQ_INT(ctx, p.rx.validations, SYNCLINK_CMD_WINDOW + 2);
 }
@@ -165,82 +175,82 @@ static void test_timeout_and_window(test_ctx_t *ctx)
 {
     pair_t p;
     setup(ctx, &p, 0);
-    CHECK_EQ_INT(ctx, synclink_poll(&p.client), 0);
+    CHECK_EQ_INT(ctx, synclink_poll(p.client), 0);
     CHECK_EQ_INT(ctx, p.tx.ticks, 0);
     p.tx.short_write = true;
-    CHECK_EQ_INT(ctx, synclink_send_command(&p.client, synclink_u32(4, 0), NULL), SYNCLINK_ERR_TX);
-    CHECK_EQ_INT(ctx, synclink_pending_count(&p.client), 0);
+    CHECK_EQ_INT(ctx, synclink_send_command(p.client, synclink_u32(4, 0), NULL), SYNCLINK_ERR_TX);
+    CHECK_EQ_INT(ctx, synclink_pending_count(p.client), 0);
     p.tx.short_write = false;
     for (unsigned i = 0; i < SYNCLINK_MAX_PENDING; ++i) {
-        CHECK_EQ_INT(ctx, synclink_send_command(&p.client, synclink_u32(4, i), NULL), 0);
+        CHECK_EQ_INT(ctx, synclink_send_command(p.client, synclink_u32(4, i), NULL), 0);
     }
-    CHECK_EQ_INT(ctx, synclink_send_command(&p.client, synclink_u32(4, 10), NULL), SYNCLINK_ERR_FULL);
+    CHECK_EQ_INT(ctx, synclink_send_command(p.client, synclink_u32(4, 10), NULL), SYNCLINK_ERR_FULL);
     p.tx.short_write = true;
     for (unsigned i = 0; i < SYNCLINK_CMD_MAX_RETRIES; ++i) {
         p.tx.now += SYNCLINK_CMD_ACK_TIMEOUT_MS;
-        CHECK_EQ_INT(ctx, synclink_poll(&p.client), SYNCLINK_ERR_TX);
+        CHECK_EQ_INT(ctx, synclink_poll(p.client), SYNCLINK_ERR_TX);
         CHECK_EQ_INT(ctx, p.tx.results, 0);
     }
     CHECK_EQ_INT(ctx, p.tx.writes, 1 + SYNCLINK_MAX_PENDING * (1 + SYNCLINK_CMD_MAX_RETRIES));
     p.tx.now += SYNCLINK_CMD_ACK_TIMEOUT_MS;
-    CHECK_EQ_INT(ctx, synclink_poll(&p.client), 0);
+    CHECK_EQ_INT(ctx, synclink_poll(p.client), 0);
     CHECK_EQ_INT(ctx, p.tx.results, SYNCLINK_MAX_PENDING);
     CHECK_EQ_INT(ctx, p.tx.result, SYNCLINK_ERR_TIMEOUT);
-    CHECK_EQ_INT(ctx, synclink_pending_count(&p.client), 0);
+    CHECK_EQ_INT(ctx, synclink_pending_count(p.client), 0);
 
     setup(ctx, &p, 1);
-    CHECK_EQ_INT(ctx, synclink_send_command(&p.client, synclink_bool(2, true), NULL), 0);
+    CHECK_EQ_INT(ctx, synclink_send_command(p.client, synclink_bool(2, true), NULL), 0);
     for (unsigned i = 1; i < SYNCLINK_CMD_WINDOW; ++i) {
-        CHECK_EQ_INT(ctx, synclink_send_command(&p.client, synclink_u32(4, i), NULL), 0);
-        CHECK_EQ_INT(ctx, deliver(&p.server, &p.tx.sent), 0);
-        CHECK_EQ_INT(ctx, deliver(&p.client, &p.rx.sent), 0);
+        CHECK_EQ_INT(ctx, synclink_send_command(p.client, synclink_u32(4, i), NULL), 0);
+        CHECK_EQ_INT(ctx, deliver(p.server, &p.tx.sent), 0);
+        CHECK_EQ_INT(ctx, deliver(p.client, &p.rx.sent), 0);
     }
-    CHECK_EQ_INT(ctx, synclink_send_command(&p.client, synclink_u32(4, 10), NULL), SYNCLINK_ERR_FULL);
+    CHECK_EQ_INT(ctx, synclink_send_command(p.client, synclink_u32(4, 10), NULL), SYNCLINK_ERR_FULL);
     p.tx.now += SYNCLINK_CMD_ACK_TIMEOUT_MS;
-    CHECK_EQ_INT(ctx, synclink_poll(&p.client), 0);
-    CHECK_EQ_INT(ctx, deliver(&p.server, &p.tx.sent), 0);
-    CHECK_EQ_INT(ctx, deliver(&p.client, &p.rx.sent), 0);
-    CHECK(ctx, p.flag && !synclink_pending_count(&p.client));
+    CHECK_EQ_INT(ctx, synclink_poll(p.client), 0);
+    CHECK_EQ_INT(ctx, deliver(p.server, &p.tx.sent), 0);
+    CHECK_EQ_INT(ctx, deliver(p.client, &p.rx.sent), 0);
+    CHECK(ctx, p.flag && !synclink_pending_count(p.client));
 }
 
 static void test_invalid_commands(test_ctx_t *ctx)
 {
     pair_t p;
     setup(ctx, &p, 1);
-    CHECK_EQ_INT(ctx, synclink_send_field(&p.client, 1), SYNCLINK_ERR_NOT_FOUND);
+    CHECK_EQ_INT(ctx, synclink_send_field(p.client, 1), SYNCLINK_ERR_NOT_FOUND);
     synclink_command_t cmd = synclink_bytes(6, p.bytes, SIZE_MAX);
-    CHECK_EQ_INT(ctx, synclink_send_command(&p.client, cmd, NULL), SYNCLINK_ERR_RANGE);
+    CHECK_EQ_INT(ctx, synclink_send_command(p.client, cmd, NULL), SYNCLINK_ERR_RANGE);
     cmd = synclink_bool(2, true);
     cmd.value.boolean = 2;
-    CHECK_EQ_INT(ctx, synclink_send_command(&p.client, cmd, NULL), SYNCLINK_ERR_RANGE);
+    CHECK_EQ_INT(ctx, synclink_send_command(p.client, cmd, NULL), SYNCLINK_ERR_RANGE);
     cmd.type = (synclink_dtype_t)0;
-    CHECK_EQ_INT(ctx, synclink_send_command(&p.client, cmd, NULL), SYNCLINK_ERR_TYPE);
+    CHECK_EQ_INT(ctx, synclink_send_command(p.client, cmd, NULL), SYNCLINK_ERR_TYPE);
     CHECK_EQ_INT(ctx, synclink_send_command(NULL, cmd, NULL), SYNCLINK_ERR_ARGUMENT);
     CHECK_EQ_INT(ctx, synclink_poll(NULL), SYNCLINK_ERR_ARGUMENT);
-    CHECK_EQ_INT(ctx, synclink_send_command(&p.client, synclink_string(5, NULL), NULL),
+    CHECK_EQ_INT(ctx, synclink_send_command(p.client, synclink_string(5, NULL), NULL),
                  SYNCLINK_ERR_ARGUMENT);
-    CHECK_EQ_INT(ctx, synclink_send_command(&p.server, synclink_u32(4, 1), NULL), SYNCLINK_ERR_CLOCK);
-    CHECK_EQ_INT(ctx, synclink_send_command(&p.client, synclink_u32(4, 1), NULL), 0);
+    CHECK_EQ_INT(ctx, synclink_send_command(p.server, synclink_u32(4, 1), NULL), SYNCLINK_ERR_CLOCK);
+    CHECK_EQ_INT(ctx, synclink_send_command(p.client, synclink_u32(4, 1), NULL), 0);
     uint8_t ack[] = {1,0,0,0,0xff,0};
-    CHECK_EQ_INT(ctx, inject(&p.client, SYNCLINK_FRAME_ACK, ack, 5), SYNCLINK_ERR_FRAME);
+    CHECK_EQ_INT(ctx, inject(p.client, SYNCLINK_FRAME_ACK, ack, 5), SYNCLINK_ERR_FRAME);
     ack[4] = 0;
-    CHECK_EQ_INT(ctx, inject(&p.client, SYNCLINK_FRAME_ACK, ack, 6), SYNCLINK_ERR_FRAME);
-    CHECK_EQ_INT(ctx, inject(&p.client, SYNCLINK_FRAME_ACK, ack, 4), SYNCLINK_ERR_FRAME);
+    CHECK_EQ_INT(ctx, inject(p.client, SYNCLINK_FRAME_ACK, ack, 6), SYNCLINK_ERR_FRAME);
+    CHECK_EQ_INT(ctx, inject(p.client, SYNCLINK_FRAME_ACK, ack, 4), SYNCLINK_ERR_FRAME);
     ack[0] = 2;
-    CHECK_EQ_INT(ctx, inject(&p.client, SYNCLINK_FRAME_ACK, ack, 5), 0);
-    CHECK_EQ_INT(ctx, synclink_pending_count(&p.client), 1);
+    CHECK_EQ_INT(ctx, inject(p.client, SYNCLINK_FRAME_ACK, ack, 5), 0);
+    CHECK_EQ_INT(ctx, synclink_pending_count(p.client), 1);
     CHECK_EQ_INT(ctx, p.tx.results, 0);
     uint8_t bad[] = {0,0,0,0,4,0x51,7,8};
-    CHECK_EQ_INT(ctx, inject(&p.server, SYNCLINK_FRAME_CMD, bad, 7), SYNCLINK_ERR_FRAME);
-    CHECK_EQ_INT(ctx, inject(&p.server, SYNCLINK_FRAME_CMD, bad, 3), SYNCLINK_ERR_FRAME);
+    CHECK_EQ_INT(ctx, inject(p.server, SYNCLINK_FRAME_CMD, bad, 7), SYNCLINK_ERR_FRAME);
+    CHECK_EQ_INT(ctx, inject(p.server, SYNCLINK_FRAME_CMD, bad, 3), SYNCLINK_ERR_FRAME);
     bad[0] = 1;
-    CHECK_EQ_INT(ctx, inject(&p.server, SYNCLINK_FRAME_CMD, bad, 8), SYNCLINK_ERR_FRAME);
-    CHECK_EQ_INT(ctx, inject(&p.server, SYNCLINK_FRAME_CMD, bad, 6), SYNCLINK_ERR_FRAME);
+    CHECK_EQ_INT(ctx, inject(p.server, SYNCLINK_FRAME_CMD, bad, 8), SYNCLINK_ERR_FRAME);
+    CHECK_EQ_INT(ctx, inject(p.server, SYNCLINK_FRAME_CMD, bad, 6), SYNCLINK_ERR_FRAME);
     CHECK_EQ_INT(ctx, p.rx.writes, 0);
-    CHECK_EQ_INT(ctx, inject(&p.server, SYNCLINK_FRAME_CMD, bad, 7), 0);
+    CHECK_EQ_INT(ctx, inject(p.server, SYNCLINK_FRAME_CMD, bad, 7), 0);
     CHECK_EQ_INT(ctx, p.rx.validations, 0);
     CHECK_EQ_INT(ctx, p.rx.updates, 0);
-    CHECK_EQ_INT(ctx, deliver(&p.client, &p.rx.sent), 0);
+    CHECK_EQ_INT(ctx, deliver(p.client, &p.rx.sent), 0);
     CHECK_EQ_INT(ctx, p.tx.result, SYNCLINK_ERR_TYPE);
 }
 
@@ -251,11 +261,11 @@ static void test_request_reuse(test_ctx_t *ctx)
     roundtrip(ctx, &p, synclink_u32(4, 60), SYNCLINK_OK);
     synclink_config_t tx = {.write = capture_write, .now_ms = read_clock, .user = &p.tx,
                             .on_result = on_result};
-    CHECK_EQ_INT(ctx, synclink_init(&p.client, &tx), SYNCLINK_OK);
+    CHECK_EQ_INT(ctx, synclink_init(p.client, &tx), SYNCLINK_OK);
     roundtrip(ctx, &p, synclink_u32(4, 90), SYNCLINK_ERR_STALE);
     CHECK(ctx, p.speed == 60 && p.rx.validations == 1);
     tx.first_request = 1000;
-    CHECK_EQ_INT(ctx, synclink_init(&p.client, &tx), SYNCLINK_OK);
+    CHECK_EQ_INT(ctx, synclink_init(p.client, &tx), SYNCLINK_OK);
     roundtrip(ctx, &p, synclink_u32(4, 90), SYNCLINK_OK);
     CHECK(ctx, p.speed == 90 && p.rx.validations == 2);
 }
@@ -288,7 +298,8 @@ static void direct_result(void *user, uint32_t request, uint8_t id, int status)
 
 static void test_immediate_ack(test_ctx_t *ctx)
 {
-    synclink_t a, b;
+    SYNCLINK_DEFINE(a);
+    SYNCLINK_DEFINE(b);
     direct_t first = {&b, -1, 0}, second = {&a, -1, 0};
     uint32_t value = 0;
     const synclink_field_t f = SYNCLINK_FIELD(1, SYNCLINK_U32, value, SYNCLINK_WRITABLE);

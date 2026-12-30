@@ -18,6 +18,31 @@ jobs:
       - run: ctest --test-dir build -C Release --output-on-failure
       - run: cmake --install build --config Release --prefix dist
 
+      - name: Check installed package from C++
+        run: |
+          cmake -S tests/consumer -B consumer -DCMAKE_PREFIX_PATH="${{ github.workspace }}/dist"
+          cmake --build consumer --config Release
+          ctest --test-dir consumer -C Release --output-on-failure
+
+  minimal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build without the manager
+        run: |
+          cmake -S . -B core -DSYNCLINK_BUILD_MANAGER=OFF
+          cmake --build core --parallel
+          ctest --test-dir core --output-on-failure
+          cmake --install core --prefix core-dist
+          test ! -e core-dist/include/synclink_manager.h
+      - name: Data only with a small buffer
+        run: |
+          cmake -S . -B data -DSYNCLINK_BUILD_MANAGER=OFF \
+            -DSYNCLINK_ENABLE_CMD_TX=OFF -DSYNCLINK_ENABLE_CMD_RX=OFF \
+            -DSYNCLINK_TX_PAYLOAD_SIZE=32 -DSYNCLINK_RX_PAYLOAD_SIZE=32
+          cmake --build data --parallel
+          ctest --test-dir data --output-on-failure
+
   sanitize:
     runs-on: ubuntu-latest
     steps:
@@ -26,14 +51,16 @@ jobs:
         run: |
           cmake -S . -B build -DCMAKE_C_COMPILER=clang -DCMAKE_C_STANDARD=99 \
             -DCMAKE_C_EXTENSIONS=OFF -DCMAKE_BUILD_TYPE=Debug \
-            -DCMAKE_C_FLAGS="-Werror -Wconversion -Wshadow -Wstrict-prototypes -fsanitize=address,undefined -fno-sanitize-recover=all"
+            -DCMAKE_C_FLAGS="-Werror -Wconversion -Wshadow -Wstrict-prototypes -Wvla -fsanitize=address,undefined -fno-sanitize-recover=all"
           cmake --build build --parallel
           ctest --test-dir build --output-on-failure
-      - name: Fuzz frame and TLV parsing
+      - name: Fuzz frame parsing and multi-link delivery
         run: |
-          clang -std=c99 -O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
-            -Isrc src/*.c tests/fuzz_feed.c -o build/fuzz_feed
-          build/fuzz_feed -runs=50000 -max_len=2048
+          for target in fuzz_feed fuzz_manager; do
+            clang -std=c99 -O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
+              -Isrc src/*.c "tests/$target.c" -o "build/$target"
+            "build/$target" -runs=50000 -max_len=2048
+          done
 
   cross:
     runs-on: ubuntu-latest
@@ -51,9 +78,9 @@ jobs:
             -DSYNCLINK_BUILD_EXAMPLES=ON
           cmake --build build --parallel
           ctest --test-dir build --output-on-failure
-      - name: Cortex-M4 compile check
+      - name: 32-bit Arm compile check
         run: |
-          arm-none-eabi-gcc -std=c99 -mcpu=cortex-m4 -mthumb -Os -fstack-usage \
+          arm-none-eabi-gcc -std=c99 -march=armv7e-m -mthumb -Os -fstack-usage \
             -Wall -Wextra -Wpedantic -Werror -isystem /usr/include/newlib -Isrc \
-            -c src/*.c examples/example_gd32.c
+            -c src/*.c examples/quickstart.c examples/multi_link.c
           arm-none-eabi-size -t synclink*.o

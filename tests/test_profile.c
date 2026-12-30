@@ -65,7 +65,8 @@ static void test_frame_limit(test_ctx_t *ctx)
 
 static void test_selected_profile(test_ctx_t *ctx)
 {
-    static synclink_t sl;
+    SYNCLINK_DEFINE(sl);
+    printf("link RAM: %zu bytes (including buffers)\n", synclink_ram_size(&sl));
     char value[SYNCLINK_MAX_VALUE_SIZE + 1];
     memset(value, 'x', sizeof(value) - 1);
     value[sizeof(value) - 1] = '\0';
@@ -141,6 +142,5 @@ int main(void)
     test_ctx_t ctx = {0};
     RUN_TEST(&ctx, test_frame_limit);
     RUN_TEST(&ctx, test_selected_profile);
-    printf("synclink_t: %zu bytes\n", sizeof(synclink_t));
     return ctx.failures != 0;
 }

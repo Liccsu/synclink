@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define FUZZ_PAYLOAD 512
+
 typedef struct {
     uint8_t flag;
     int32_t number;
@@ -39,12 +41,14 @@ static int feed(state_t *state, const uint8_t *data, size_t size, size_t chunk)
     };
     synclink_config_t cfg = {.write = sink, .user = state, .on_update = updated,
                              .fields = fields, .field_count = SYNCLINK_COUNT_OF(fields)};
-    synclink_t sl;
-    if (synclink_init(&sl, &cfg)) abort();
+    SYNCLINK_DEFINE_CUSTOM(short_rx, 0, 16, 8, 0, 1);
+    SYNCLINK_DEFINE_SIZED(long_rx, 16, FUZZ_PAYLOAD);
+    synclink_t *sl = size && (data[size / 2] & 1u) ? &short_rx : &long_rx;
+    if (synclink_init(sl, &cfg)) abort();
     int result = 0;
     while (size) {
         size_t n = size < chunk ? size : chunk;
-        int rc = synclink_feed(&sl, data, n);
+        int rc = synclink_feed(sl, data, n);
         if (!result) result = rc;
         size -= n;
         data += n;
@@ -70,8 +74,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     if (!size) return 0;
     size_t chunk = 1u + (data[0] & 15u);
     check_chunks(data, size, chunk);
-    if (size <= SYNCLINK_RX_PAYLOAD_SIZE) {
-        uint8_t frame[SYNCLINK_FRAME_SIZE(SYNCLINK_RX_PAYLOAD_SIZE)];
+    if (size <= FUZZ_PAYLOAD) {
+        uint8_t frame[SYNCLINK_FRAME_SIZE(FUZZ_PAYLOAD)];
         size_t len;
         for (int t = SYNCLINK_FRAME_DATA; t <= SYNCLINK_FRAME_ACK; ++t) {
             if (synclink_encode_frame(frame, sizeof(frame), (synclink_frame_type_t)t,

@@ -18,6 +18,11 @@ typedef struct {
     uint16_t used;
     bool receiving;
     bool active;
+} synclink_decoder_state_t;
+
+/* 直接使用编解码器时的默认存储。链路内部按各自容量分配。 */
+typedef struct {
+    synclink_decoder_state_t state;
     uint8_t buffer[SYNCLINK_FRAME_SIZE(SYNCLINK_RX_PAYLOAD_SIZE) - 2u];
 } synclink_decoder_t;
 
@@ -29,7 +34,7 @@ typedef int (*synclink_frame_cb)(void *user, synclink_frame_type_t type,
 int synclink_encode_frame(uint8_t *out, size_t capacity, synclink_frame_type_t type,
                           const uint8_t *body, size_t len, size_t *written);
 
-/* 初始化或在 UART 报错/丢字节后丢弃半帧。也可用 {0} 初始化。 */
+/* 初始化解码器或丢弃未完成的帧。也可用 {0} 初始化。 */
 void synclink_decoder_reset(synclink_decoder_t *decoder);
 
 /* 可一次喂任意长度。返回第一处错误，仍处理本批后续帧。 */

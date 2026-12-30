@@ -2,7 +2,7 @@
 
 static void test_config(test_ctx_t *ctx)
 {
-    synclink_t sl;
+    SYNCLINK_DEFINE(sl);
     uint32_t value = 0;
     synclink_field_t fields[] = {
         SYNCLINK_FIELD(255, SYNCLINK_U32, value, SYNCLINK_SUBSCRIBE),
@@ -41,7 +41,7 @@ static void test_config(test_ctx_t *ctx)
     CHECK_EQ_INT(ctx, synclink_init(&sl, &cfg), SYNCLINK_ERR_RANGE);
     cfg.field_count = 257;
     CHECK_EQ_INT(ctx, synclink_init(&sl, &cfg), SYNCLINK_ERR_ARGUMENT);
-    for (int error = SYNCLINK_ERR_BUSY; error <= SYNCLINK_OK; ++error) {
+    for (int error = SYNCLINK_ERR_DUP_LINK; error <= SYNCLINK_OK; ++error) {
         CHECK(ctx, strcmp(synclink_strerror(error), synclink_strerror(1)) != 0);
     }
 }
@@ -80,7 +80,8 @@ typedef struct {
 
 static void test_fields(test_ctx_t *ctx)
 {
-    synclink_t a, b;
+    SYNCLINK_DEFINE(a);
+    SYNCLINK_DEFINE(b);
     port_t port = {0};
     values_t v = {200, -123, 65535, -32768, 3000, INT32_MIN, UINT64_MAX, INT64_MIN,
                   23.5f, -0.125, 1, "hello from synclink", {0, 0xff, 0, 0x80}};
@@ -128,7 +129,7 @@ static void test_fields(test_ctx_t *ctx)
 
 static void test_invalid_data(test_ctx_t *ctx)
 {
-    synclink_t sl;
+    SYNCLINK_DEFINE(sl);
     port_t port = {0};
     uint8_t flag = 0, plain = 0;
     uint32_t value = 7;
@@ -170,7 +171,7 @@ static void test_invalid_data(test_ctx_t *ctx)
 
 static void test_capacity(test_ctx_t *ctx)
 {
-    synclink_t sl;
+    SYNCLINK_DEFINE(sl);
     port_t port = {0};
     uint8_t values[256] = {0};
     synclink_field_t fields[256];
@@ -188,7 +189,7 @@ static void test_capacity(test_ctx_t *ctx)
 }
 
 typedef struct {
-    synclink_t link;
+    synclink_t *link;
     uint8_t a, b;
     uint8_t order[2];
     unsigned calls;
@@ -205,30 +206,31 @@ static void observe(void *user, uint8_t id)
     if (!o->calls) {
         o->consistent = o->a == 5 && o->b == 7;
         const uint8_t byte = 0;
-        o->feed_rc = synclink_feed(&o->link, &byte, 1);
-        o->poll_rc = synclink_poll(&o->link);
+        o->feed_rc = synclink_feed(o->link, &byte, 1);
+        o->poll_rc = synclink_poll(o->link);
     }
     ++o->calls;
 }
 
 static void test_snapshot(test_ctx_t *ctx)
 {
-    observer_t o = {0};
+    SYNCLINK_DEFINE(observed);
+    observer_t o = {.link = &observed};
     const synclink_field_t fields[] = {
         SYNCLINK_FIELD(2, SYNCLINK_U8, o.b, SYNCLINK_SUBSCRIBE),
         SYNCLINK_FIELD(1, SYNCLINK_U8, o.a, SYNCLINK_SUBSCRIBE)
     };
     synclink_config_t cfg = {.fields = fields, .field_count = 2, .user = &o, .on_update = observe};
     const uint8_t data[] = {1,0x11,5,2,0x11,7};
-    CHECK_EQ_INT(ctx, synclink_init(&o.link, &cfg), 0);
-    CHECK_EQ_INT(ctx, inject(&o.link, SYNCLINK_FRAME_DATA, data, sizeof(data)), 0);
+    CHECK_EQ_INT(ctx, synclink_init(o.link, &cfg), 0);
+    CHECK_EQ_INT(ctx, inject(o.link, SYNCLINK_FRAME_DATA, data, sizeof(data)), 0);
     CHECK(ctx, o.consistent && o.calls == 2 && o.order[0] == 2 && o.order[1] == 1);
     CHECK_EQ_INT(ctx, o.feed_rc, SYNCLINK_ERR_BUSY);
     CHECK_EQ_INT(ctx, o.poll_rc, SYNCLINK_ERR_BUSY);
-    CHECK_EQ_INT(ctx, synclink_send_all(&o.link), SYNCLINK_ERR_ARGUMENT);
+    CHECK_EQ_INT(ctx, synclink_send_all(o.link), SYNCLINK_ERR_ARGUMENT);
     const uint8_t cmd[] = {1,0,0,0,2,0x11,7};
-    CHECK_EQ_INT(ctx, inject(&o.link, SYNCLINK_FRAME_CMD, cmd, sizeof(cmd)), SYNCLINK_ERR_ACCESS);
-    CHECK_EQ_INT(ctx, inject(&o.link, SYNCLINK_FRAME_DATA, data, sizeof(data)), 0);
+    CHECK_EQ_INT(ctx, inject(o.link, SYNCLINK_FRAME_CMD, cmd, sizeof(cmd)), SYNCLINK_ERR_ACCESS);
+    CHECK_EQ_INT(ctx, inject(o.link, SYNCLINK_FRAME_DATA, data, sizeof(data)), 0);
     CHECK_EQ_INT(ctx, o.calls, 4);
 }
 

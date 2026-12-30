@@ -8,7 +8,7 @@ if(SYNCLINK_CUSTOM_CONFIG)
     return()
 endif()
 
-add_executable(synclink_tests test_main.c test_codec.c test_synclink.c test_commands.c)
+add_executable(synclink_tests test_main.c test_codec.c test_synclink.c test_commands.c test_instances.c)
 target_link_libraries(synclink_tests PRIVATE synclink)
 synclink_warnings(synclink_tests)
 add_test(NAME synclink_tests COMMAND synclink_tests)
@@ -22,12 +22,19 @@ function(synclink_test_variant name)
     add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
-synclink_test_variant(data_only SYNCLINK_MAX_PENDING=0 SYNCLINK_ENABLE_CMD_RX=0
+synclink_test_variant(data_only SYNCLINK_ENABLE_CMD_TX=0 SYNCLINK_ENABLE_CMD_RX=0
     SYNCLINK_MAX_VALUE_SIZE=8 SYNCLINK_TX_PAYLOAD_SIZE=10 SYNCLINK_RX_PAYLOAD_SIZE=10)
-synclink_test_variant(receiver SYNCLINK_MAX_PENDING=0)
+synclink_test_variant(receiver SYNCLINK_ENABLE_CMD_TX=0)
 synclink_test_variant(tiny SYNCLINK_MAX_PENDING=1 SYNCLINK_CMD_WINDOW=1
     SYNCLINK_CMD_MAX_RETRIES=0 SYNCLINK_MAX_VALUE_SIZE=8
     SYNCLINK_TX_PAYLOAD_SIZE=4 SYNCLINK_RX_PAYLOAD_SIZE=16)
 synclink_test_variant(maximum SYNCLINK_MAX_VALUE_SIZE=255 SYNCLINK_MAX_PENDING=255
     SYNCLINK_CMD_WINDOW=255 SYNCLINK_CMD_MAX_RETRIES=255
     SYNCLINK_TX_PAYLOAD_SIZE=65273 SYNCLINK_RX_PAYLOAD_SIZE=65273)
+
+if(SYNCLINK_BUILD_MANAGER)
+    add_executable(synclink_manager_tests test_manager.c)
+    target_link_libraries(synclink_manager_tests PRIVATE synclink)
+    synclink_warnings(synclink_manager_tests)
+    add_test(NAME synclink_manager_tests COMMAND synclink_manager_tests)
+endif()

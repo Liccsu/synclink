@@ -1,4 +1,4 @@
-#include "synclink_codec.h"
+#include "synclink_codec_internal.h"
 #include "synclink_crc.h"
 #include <string.h>
 
@@ -52,14 +52,12 @@ int synclink_encode_frame(uint8_t *out, size_t capacity, synclink_frame_type_t t
 void synclink_decoder_reset(synclink_decoder_t *decoder)
 {
     if (decoder) {
-        decoder->used = 0;
-        decoder->receiving = false;
-        decoder->active = false;
+        decoder->state = (synclink_decoder_state_t){0};
     }
 }
 
 /* 输出位置始终落后于输入，分片帧可在同一缓冲区内解码。 */
-static int decode_packet(uint8_t *raw, const uint8_t *src, size_t size,
+static int decode_packet(uint8_t *raw, const uint8_t *src, size_t size, uint16_t limit,
                          synclink_frame_cb callback, void *user)
 {
     size_t n = 0;
@@ -81,7 +79,7 @@ static int decode_packet(uint8_t *raw, const uint8_t *src, size_t size,
     if (n < 3) {
         return SYNCLINK_ERR_FRAME;
     }
-    if (n - 3 > SYNCLINK_RX_PAYLOAD_SIZE) {
+    if (n - 3 > limit) {
         return SYNCLINK_ERR_OVERFLOW;
     }
     uint16_t crc = (uint16_t)(raw[n - 2] | ((uint16_t)raw[n - 1] << 8));
@@ -100,13 +98,19 @@ int synclink_decoder_feed(synclink_decoder_t *dec, const uint8_t *data, size_t l
     if (!dec || (!data && len != 0) || !callback) {
         return SYNCLINK_ERR_ARGUMENT;
     }
+    if (len == 1 && sl_push_byte(&dec->state, dec->buffer, sizeof(dec->buffer), *data)) {
+        return SYNCLINK_OK;
+    }
+    return sl_decode(&dec->state, dec->buffer, SYNCLINK_RX_PAYLOAD_SIZE,
+                     data, len, callback, user);
+}
+
+int sl_decode(synclink_decoder_state_t *dec, uint8_t *buffer, uint16_t limit,
+              const uint8_t *data, size_t len, synclink_frame_cb callback, void *user)
+{
+    const size_t capacity = SYNCLINK_FRAME_SIZE(limit) - 2u;
     if (dec->active) {
         return SYNCLINK_ERR_BUSY;
-    }
-    /* 单字节 UART 路径无需调用 memchr/memcpy。边界和溢出复用下方处理。 */
-    if (len == 1 && *data && dec->receiving && dec->used < sizeof(dec->buffer)) {
-        dec->buffer[dec->used++] = *data;
-        return SYNCLINK_OK;
     }
     dec->active = true;
     int result = SYNCLINK_OK;
@@ -121,20 +125,20 @@ int synclink_decoder_feed(synclink_decoder_t *dec, const uint8_t *data, size_t l
         size_t n = end ? (size_t)(end - data) : len;
         if (dec->receiving) {
             int rc = SYNCLINK_OK;
-            if (n > sizeof(dec->buffer) - dec->used) {
+            if (n > capacity - dec->used) {
                 dec->used = 0;
                 dec->receiving = false;
                 rc = SYNCLINK_ERR_OVERFLOW;
             } else if (end && !dec->used && n) {
                 /* 完整帧直接从调用方缓冲解码，省去分片拼接。 */
-                rc = decode_packet(dec->buffer, data, n, callback, user);
+                rc = decode_packet(buffer, data, n, limit, callback, user);
             } else {
-                memcpy(dec->buffer + dec->used, data, n);
+                memcpy(buffer + dec->used, data, n);
                 dec->used = (uint16_t)(dec->used + n);
                 if (end && dec->used) {
                     size_t total = dec->used;
                     dec->used = 0;
-                    rc = decode_packet(dec->buffer, dec->buffer, total, callback, user);
+                    rc = decode_packet(buffer, buffer, total, limit, callback, user);
                 }
             }
             if (result == SYNCLINK_OK) {

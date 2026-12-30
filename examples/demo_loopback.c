@@ -63,11 +63,13 @@ static void result(void *user, uint32_t request, uint8_t id, int status)
 
 int main(void)
 {
-    static synclink_t gd32, esp32;
+    SYNCLINK_DEFINE_CUSTOM(gd32, 64, 16, 24, 0, 4);
+    SYNCLINK_DEFINE_CUSTOM(esp32, 0, 64, 24, 1, 0);
     static port_t device, client;
     synclink_config_t gd_io = {.write = queue_write, .user = &device, .on_update = updated};
     synclink_config_t esp_io = {
-        .write = queue_write, .user = &client, .now_ms = now_ms, .on_result = result
+        .write = queue_write, .user = &client, .now_ms = now_ms, .on_result = result,
+        .peer_window = 4
     };
     TRY(gd32_setup(&gd32, gd_io));
     TRY(esp32_setup(&esp32, esp_io));

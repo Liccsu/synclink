@@ -1,5 +1,7 @@
 #include "test_framework.h"
-#include "synclink_codec.h"
+#include "synclink_codec_internal.h"
+
+#define TEST_PAYLOAD 512
 #include "synclink_crc.h"
 #include <string.h>
 
@@ -7,7 +9,7 @@ typedef struct {
     unsigned count;
     synclink_frame_type_t type;
     size_t len;
-    uint8_t body[SYNCLINK_RX_PAYLOAD_SIZE];
+    uint8_t body[TEST_PAYLOAD];
 } capture_t;
 
 static int capture(void *user, synclink_frame_type_t type, const uint8_t *body, size_t len)
@@ -51,6 +53,13 @@ static void test_wire_vector(test_ctx_t *ctx)
                                             body, sizeof(body), &len), SYNCLINK_OK);
     CHECK_EQ_INT(ctx, len, sizeof(packet));
     CHECK(ctx, memcmp(out, packet, sizeof(packet)) == 0);
+    synclink_decoder_t bytes = {0};
+    capture_t received = {0};
+    for (size_t i = 0; i < sizeof(packet); ++i) {
+        CHECK_EQ_INT(ctx, synclink_decoder_feed(&bytes, packet + i, 1, capture, &received), 0);
+    }
+    CHECK_EQ_INT(ctx, received.count, 1);
+    CHECK(ctx, received.len == sizeof(body) && !memcmp(received.body, body, sizeof(body)));
     for (size_t i = 0; i <= sizeof(packet); ++i) {
         synclink_decoder_t dec = {0};
         capture_t c = {0};
@@ -66,7 +75,7 @@ static void test_wire_vector(test_ctx_t *ctx)
 
 static void test_cobs_boundaries(test_ctx_t *ctx)
 {
-    uint8_t data[SYNCLINK_RX_PAYLOAD_SIZE];
+    uint8_t data[TEST_PAYLOAD];
     uint8_t out[SYNCLINK_FRAME_SIZE(sizeof(data))];
     for (size_t n = 0; n <= sizeof(data); ++n) {
         for (unsigned pattern = 0; pattern < 3; ++pattern) {
@@ -81,10 +90,11 @@ static void test_cobs_boundaries(test_ctx_t *ctx)
             CHECK(ctx, len >= n + 6 && len <= SYNCLINK_FRAME_SIZE(n));
             CHECK(ctx, !memchr(out + 1, 0, len - 2));
             capture_t c = {0};
-            synclink_decoder_t dec = {0};
+            synclink_decoder_state_t dec = {0};
+            uint8_t buffer[SYNCLINK_FRAME_SIZE(TEST_PAYLOAD) - 2u];
             int rc = 0;
             for (size_t i = 0; i < len; ++i) {
-                rc |= synclink_decoder_feed(&dec, out + i, 1, capture, &c);
+                rc |= sl_decode(&dec, buffer, (uint16_t)n, out + i, 1, capture, &c);
             }
             CHECK_EQ_INT(ctx, rc, SYNCLINK_OK);
             CHECK_EQ_INT(ctx, c.count, 1);
@@ -119,10 +129,12 @@ static void test_recovery(test_ctx_t *ctx)
     uint8_t noise[sizeof(dec.buffer) + 1];
     memset(noise, 1, sizeof(noise));
     /* 编码块不超长，但解码出的正文超出 RX 上限。 */
-    noise[sizeof(dec.buffer)] = 0;
-    CHECK_EQ_INT(ctx, synclink_decoder_feed(&dec, noise, sizeof(noise), capture, &c),
-                 SYNCLINK_ERR_OVERFLOW);
-    noise[sizeof(dec.buffer)] = 1;
+    uint8_t longer[SYNCLINK_FRAME_SIZE(TEST_PAYLOAD) - 1u];
+    uint8_t buffer[sizeof(longer) - 1u];
+    memset(longer, 1, sizeof(longer));
+    longer[sizeof(buffer)] = 0;
+    CHECK_EQ_INT(ctx, sl_decode(&dec.state, buffer, TEST_PAYLOAD, longer, sizeof(longer),
+                                capture, &c), SYNCLINK_ERR_OVERFLOW);
     CHECK_EQ_INT(ctx, synclink_decoder_feed(&dec, noise, sizeof(noise), capture, &c),
                  SYNCLINK_ERR_OVERFLOW);
     CHECK_EQ_INT(ctx, synclink_decoder_feed(&dec, packet, sizeof(packet), capture, &c), 0);

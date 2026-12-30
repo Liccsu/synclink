@@ -5,14 +5,15 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#define SYNCLINK_VERSION_MAJOR 2
+#define SYNCLINK_VERSION_MAJOR 3
+#define SYNCLINK_PROTOCOL_VERSION 2
 #define SYNCLINK_COUNT_OF(array) (sizeof(array) / sizeof((array)[0]))
 
 /* 高半字节为协议版本。 */
 typedef enum {
-    SYNCLINK_FRAME_DATA = 0x21,
-    SYNCLINK_FRAME_CMD  = 0x22,
-    SYNCLINK_FRAME_ACK  = 0x23
+    SYNCLINK_FRAME_DATA = (SYNCLINK_PROTOCOL_VERSION << 4) | 1,
+    SYNCLINK_FRAME_CMD  = (SYNCLINK_PROTOCOL_VERSION << 4) | 2,
+    SYNCLINK_FRAME_ACK  = (SYNCLINK_PROTOCOL_VERSION << 4) | 3
 } synclink_frame_type_t;
 
 typedef enum {
@@ -40,7 +41,8 @@ typedef enum {
     SYNCLINK_ERR_CRC        = -14,
     SYNCLINK_ERR_CLOCK      = -15,
     SYNCLINK_ERR_DISABLED   = -16,
-    SYNCLINK_ERR_BUSY       = -17
+    SYNCLINK_ERR_BUSY       = -17,
+    SYNCLINK_ERR_DUP_LINK   = -18
 } synclink_status_t;
 
 #endif

@@ -10,19 +10,19 @@ static size_t loopback(void *peer, const uint8_t *data, size_t len)
 
 int main(void)
 {
-    static synclink_t sender, receiver;
-    static uint32_t rpm = 3000, mirror;
+    SYNCLINK_DEFINE(sender);
+    SYNCLINK_DEFINE(receiver);
+    static uint32_t value = 3000, mirror;
     static const synclink_field_t tx[] = {
-        SYNCLINK_FIELD(1, SYNCLINK_U32, rpm, SYNCLINK_PUBLISH)
+        SYNCLINK_FIELD(1, SYNCLINK_U32, value, SYNCLINK_PUBLISH)
     };
     static const synclink_field_t rx[] = {
         SYNCLINK_FIELD(1, SYNCLINK_U32, mirror, SYNCLINK_SUBSCRIBE)
     };
     synclink_config_t publisher = {
-        .fields = tx, .field_count = SYNCLINK_COUNT_OF(tx),
-        .write = loopback, .user = &receiver
+        SYNCLINK_FIELDS(tx), .write = loopback, .user = &receiver
     };
-    synclink_config_t subscriber = {.fields = rx, .field_count = SYNCLINK_COUNT_OF(rx)};
+    synclink_config_t subscriber = {SYNCLINK_FIELDS(rx)};
 
     int rc = synclink_init(&receiver, &subscriber);
     if (!rc) rc = synclink_init(&sender, &publisher);
@@ -31,6 +31,6 @@ int main(void)
         fprintf(stderr, "%s\n", synclink_strerror(rc));
         return 1;
     }
-    printf("rpm = %" PRIu32 "\n", mirror);
-    return mirror == rpm ? 0 : 1;
+    printf("value = %" PRIu32 "\n", mirror);
+    return mirror == value ? 0 : 1;
 }
