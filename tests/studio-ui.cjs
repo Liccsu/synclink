@@ -7,8 +7,27 @@ consoleEvents.on("jsdomError", (e) => {
   console.error(e);
   errors.push(e);
 });
-let rx;
+let rx, nextWrite;
+function blockNextWrite() {
+  let resume;
+  nextWrite = new Promise((resolve) => {
+    resume = resolve;
+  });
+  return resume;
+}
 const log = [];
+// 未完成的 Promise 不会阻止 Node 退出。断开后若仍在等待写入，必须让测试失败。
+async function expectCancelled(send) {
+  let timer;
+  try {
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Error("串口断开后发送仍未结束")), 1000);
+    });
+    await Promise.race([send, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 const port = {
   async open(o) {
     log.push(o.baudRate);
@@ -17,15 +36,19 @@ const port = {
         rx = ctrl;
       },
     });
+    this.writable = new WritableStream({
+      write(b) {
+        log.push(b);
+        const wait = nextWrite;
+        nextWrite = null;
+        return wait;
+      },
+    });
   },
   async close() {
+    assert(!this.readable.locked && !this.writable.locked);
     log.push("closed");
   },
-  writable: new WritableStream({
-    write(b) {
-      log.push(b);
-    },
-  }),
 };
 (async () => {
   const dom = await JSDOM.fromFile(join(__dirname, "..", "tools/studio/index.html"), {
@@ -162,6 +185,52 @@ const port = {
   rx.enqueue(Uint8Array.from([0, 3, 35, 1, 1, 1, 1, 3, 169, 95, 0]));
   await new Promise((res) => setTimeout(res, 40));
   assert.match($("ack").textContent, /超时/);
+  assert.equal($("serial-status").textContent, "已连接");
+
+  // 底层写入一直不返回时，写入超时必须能独立结束本次发送。
+  c("#build");
+  const resumeOld = blockNextWrite();
+  const stalled = $("transmit").onclick();
+  assert.match($("ack").textContent, /正在写入/);
+  assert(!$("connect").disabled);
+  await new Promise((res) => setTimeout(res, 40));
+  assert.match($("ack").textContent, /写入超时.*结果未知/);
+  assert.equal($("serial-status").textContent, "未连接");
+  assert.equal(log.at(-1), "closed");
+  assert(!$("connect").disabled && $("transmit").disabled);
+  await expectCancelled(stalled);
+
+  // 复用同一个端口时，上一轮的迟到写入不能改变新会话。用户可以主动断开。
+  await $("connect").onclick();
+  c("#build");
+  const resumeManual = blockNextWrite();
+  const manual = $("transmit").onclick();
+  resumeOld();
+  await Promise.resolve();
+  assert.match($("ack").textContent, /正在写入/);
+  assert(!$("connect").disabled);
+  await $("connect").onclick();
+  assert.match($("ack").textContent, /已断开串口.*结果未知/);
+  assert.equal(log.at(-1), "closed");
+  await expectCancelled(manual);
+  resumeManual();
+
+  // 拔出设备时也不应等待被阻塞的写入。
+  await $("connect").onclick();
+  c("#build");
+  const resumeDetached = blockNextWrite();
+  const detached = $("transmit").onclick();
+  rx.error(new Error("写入期间断开"));
+  await new Promise((res) => setTimeout(res, 20));
+  assert.match($("ack").textContent, /连接中断.*结果未知/);
+  assert.equal(log.at(-1), "closed");
+  await expectCancelled(detached);
+  resumeDetached();
+
+  await $("connect").onclick();
+  c("#build");
+  await $("transmit").onclick();
+  assert.match($("ack").textContent, /等待 ACK/);
   await $("connect").onclick();
   c("nav [data-page=setup]");
   input(field(3, 4), "ab");
@@ -169,7 +238,7 @@ const port = {
   assert($("build").disabled && $("transmit").disabled);
   assert.match($("value-help").textContent, /配置/);
   assert(!errors.length);
-  console.log("DOM: edits, validation, budgets, codegen, parse, serial mock, ACK and detach passed.");
+  console.log("DOM: edits, validation, budgets, codegen, parse, ACK, write timeout and reconnect passed.");
   w.close();
 })().catch((e) => {
   console.error(e);

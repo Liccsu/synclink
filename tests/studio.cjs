@@ -200,6 +200,50 @@ int main(void) {
   compile("app.c", "a.c", "b.c", ...sources, "-o", "app");
   execFileSync(path.join(dir, "app"));
 
+  // 仅命令的发送端没有字段表。无效长度不能写串口、分配请求号或占用唯一的槽。
+  build({
+    ...P.defaults(),
+    fields: [
+      { id: 1, key: "LABEL", type: "STRING", size: 4, mode: "cmdA" },
+      { id: 2, key: "PAIR", type: "BYTES", size: 2, mode: "cmdA" },
+    ],
+  });
+  fs.writeFileSync(
+    path.join(dir, "lengths.c"),
+    `
+#include "synclink_project.h"
+#include <string.h>
+static unsigned writes;
+static uint32_t now(void *user) { (void)user; return 0; }
+static size_t send(void *user, const uint8_t *data, size_t n) {
+    (void)user;
+    ++writes;
+    return b_receive(data, n) ? 0 : n;
+}
+static size_t ack(void *user, const uint8_t *data, size_t n) {
+    (void)user;
+    return a_receive(data, n) ? 0 : n;
+}
+int main(void) {
+    uint32_t request = 99;
+    const uint8_t bytes[] = {0, 42, 3};
+    if (a_start(send, NULL, now, NULL) || b_start(ack, NULL, NULL)) return 1;
+    if (a_request_label("1234", &request) != SYNCLINK_ERR_RANGE) return 2;
+    if (a_request_label(NULL, &request) != SYNCLINK_ERR_ARGUMENT) return 3;
+    if (a_request_pair(bytes, 1, &request) != SYNCLINK_ERR_TYPE) return 4;
+    if (a_request_pair(bytes, 3, &request) != SYNCLINK_ERR_TYPE) return 5;
+    if (a_request_pair(NULL, 2, &request) != SYNCLINK_ERR_ARGUMENT) return 6;
+    if (writes || request != 99) return 7;
+    if (a_request_label("123", &request) || request != 1 || strcmp(b_value_label, "123")) return 8;
+    if (a_request_label("", &request) || request != 2 || b_value_label[0]) return 9;
+    if (a_request_pair(bytes, 2, &request) || request != 3 || memcmp(b_value_pair, bytes, 2)) return 10;
+    return writes != 3;
+}
+`,
+  );
+  compile("lengths.c", "a.c", "b.c", ...sources, "-o", "lengths");
+  execFileSync(path.join(dir, "lengths"));
+
   for (const mode of Object.keys(P.modes)) build(only(mode));
   for (const type of ["BYTES", "STRING", "BOOL", "U64"]) build(only("editB", type));
   for (const profile of ["normal", "small", "custom"]) {

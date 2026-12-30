@@ -246,10 +246,23 @@ const Project = (() => {
             : f.type === "BYTES"
               ? "const void *value, size_t len"
               : `FIELD_${f.key}_t value`;
-        const value = `SL_VALUE(FIELD_${f.key}, value${f.type === "BYTES" ? ", len" : ""})`;
-        method(`request_${f.key.toLowerCase()}(${arg}, uint32_t *request)`, [
-          `    return synclink_send_command(&${name}, ${value}, request);`,
-        ]);
+        const body = [];
+        let value = `SL_VALUE(FIELD_${f.key}, value${f.type === "BYTES" ? ", len" : ""})`;
+        // 命令发送端可能没有本地绑定，实例的单值上限也可能大于该字段。
+        if (f.type === "STRING") {
+          body.push(
+            `    const synclink_value_t cmd = ${value};`,
+            `    if (cmd.value.bytes.len >= sizeof(FIELD_${f.key}_t)) return SYNCLINK_ERR_RANGE;`,
+          );
+          value = "cmd";
+        } else if (f.type === "BYTES") {
+          body.push(
+            "    if (!value) return SYNCLINK_ERR_ARGUMENT;",
+            `    if (len != sizeof(FIELD_${f.key}_t)) return SYNCLINK_ERR_TYPE;`,
+          );
+        }
+        body.push(`    return synclink_send_command(&${name}, ${value}, request);`);
+        method(`request_${f.key.toLowerCase()}(${arg}, uint32_t *request)`, body);
       }
     }
     const bindings = [];

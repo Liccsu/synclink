@@ -29,18 +29,26 @@ typedef struct {
 /* C11 通过对象地址推导类型。只接受支持的标量、char 数组和 uint8_t 数组。
  * 不使用 default，指针、只读对象及不支持的类型在编译期报错。 */
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__cplusplus)
+/* MSVC 的 _Generic 要求数组长度完全匹配。它不支持变长数组，可直接用数组
+ * 长度检查常量 ID，避免在 sizeof 内定义匿名结构体引发 C4116。 */
+#if defined(_MSC_VER) && !defined(__clang__)
+#define SL_PRIVATE_ARRAY_BOUND(var) sizeof(var)
+#define SL_PRIVATE_ID(id) ((uint8_t)((id) + 0u * sizeof(char[(uintmax_t)(id) <= UINT8_MAX ? 1 : -1])))
+#else
+#define SL_PRIVATE_ARRAY_BOUND(var)
+#define SL_PRIVATE_ID(id) ((uint8_t)((id) + 0u * sizeof(struct {                              \
+    _Static_assert((uintmax_t)(id) <= UINT8_MAX, "SyncLink ID must be 0..255");               \
+    char unused;                                                                              \
+})))
+#endif
 #define SYNCLINK_TYPEOF(var) _Generic(&(var),                                                 \
     uint8_t *: SYNCLINK_U8,   int8_t *: SYNCLINK_I8,                                          \
     uint16_t *: SYNCLINK_U16, int16_t *: SYNCLINK_I16,                                        \
     uint32_t *: SYNCLINK_U32, int32_t *: SYNCLINK_I32,                                        \
     uint64_t *: SYNCLINK_U64, int64_t *: SYNCLINK_I64,                                        \
     float *: SYNCLINK_F32, double *: SYNCLINK_F64, bool *: SYNCLINK_BOOL,                     \
-    char (*)[]: SYNCLINK_STRING, uint8_t (*)[]: SYNCLINK_BYTES)
-/* 简写用常量 ID，保证窄化到 uint8_t 前已经检查取值范围。 */
-#define SL_PRIVATE_ID(id) ((uint8_t)((id) + 0u * sizeof(struct {                              \
-    _Static_assert((uintmax_t)(id) <= UINT8_MAX, "SyncLink ID must be 0..255");               \
-    char unused;                                                                              \
-})))
+    char (*)[SL_PRIVATE_ARRAY_BOUND(var)]: SYNCLINK_STRING,                                    \
+    uint8_t (*)[SL_PRIVATE_ARRAY_BOUND(var)]: SYNCLINK_BYTES)
 #define SL_AUTO(id, var, access) SYNCLINK_FIELD(SL_PRIVATE_ID(id), SYNCLINK_TYPEOF(var), var, access)
 #define SL_PUBLISH(id, var)   SL_AUTO(id, var, SYNCLINK_PUBLISH)
 #define SL_SUBSCRIBE(id, var) SL_AUTO(id, var, SYNCLINK_SUBSCRIBE)

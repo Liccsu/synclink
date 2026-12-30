@@ -63,6 +63,21 @@ static void test_frame_limit(test_ctx_t *ctx)
     CHECK_EQ_INT(ctx, frames, 1);
 }
 
+/* SMALL 的一个命令槽只受发送开关控制，与默认实例的槽数无关。 */
+static void test_small_commands(test_ctx_t *ctx)
+{
+    SYNCLINK_DEFINE_SMALL(small);
+    synclink_config_t cfg = {.write = write_frame, .now_ms = clock_ms, .send_commands = true};
+#if SYNCLINK_ENABLE_CMD_TX
+    CHECK_EQ_INT(ctx, synclink_init(&small, &cfg), SYNCLINK_OK);
+    CHECK_EQ_INT(ctx, synclink_send_command(&small, synclink_u8(1, 42), NULL), SYNCLINK_OK);
+    CHECK_EQ_INT(ctx, synclink_pending_count(&small), 1);
+    CHECK_EQ_INT(ctx, synclink_send_command(&small, synclink_u8(1, 43), NULL), SYNCLINK_ERR_FULL);
+#else
+    CHECK_EQ_INT(ctx, synclink_init(&small, &cfg), SYNCLINK_ERR_DISABLED);
+#endif
+}
+
 static void test_selected_profile(test_ctx_t *ctx)
 {
     SYNCLINK_DEFINE(sl);
@@ -147,5 +162,6 @@ int main(void)
     test_ctx_t ctx = {0};
     RUN_TEST(&ctx, test_frame_limit);
     RUN_TEST(&ctx, test_selected_profile);
+    RUN_TEST(&ctx, test_small_commands);
     return ctx.failures != 0;
 }

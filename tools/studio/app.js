@@ -348,11 +348,8 @@
   let count = 0,
     preview = null,
     serial = null,
-    reader = null,
     pending = null,
-    reading = null;
-  let changingPort = false,
-    writing = null;
+    changingPort = false;
   function log(label, lines, bad = false) {
     const article = el("article", "", bad ? "bad" : "");
     article.append(el("b", label), el("small", new Date().toLocaleTimeString("zh-CN")));
@@ -442,10 +439,12 @@
     $("preview").textContent = "";
     $("transmit").disabled = true;
   }
+  function canTransmit() {
+    return !changingPort && serial?.port.writable && !serial.cancelWrite && preview && !pending;
+  }
   function syncSend() {
-    const busy = changingPort || !!writing;
-    $("transmit").disabled = busy || !serial?.writable || !preview || !!pending;
-    $("connect").disabled = busy || !navigator.serial;
+    $("transmit").disabled = !canTransmit();
+    $("connect").disabled = changingPort || !navigator.serial;
   }
   $("target").onchange = updateCommands;
   $("command-field").oninput = describeValue;
@@ -475,41 +474,35 @@
     $("ack").classList.toggle("error", error);
     syncSend();
   }
-  async function listen(port) {
+  function closePort(port) {
+    port.close().catch((e) => log("关闭串口失败", [e.message], true));
+  }
+  function disconnect(message) {
+    const { port, reader, cancelWrite } = serial;
+    serial = null;
+    if (pending) finish(message, true);
+    cancelWrite?.();
+    // 驱动阻塞时 abort 和 close 也可能迟迟不完成。先释放流锁，允许重新选择端口。
+    reader.cancel().catch(() => {}); // 拔出设备时读取流可能已出错。
+    reader.releaseLock();
+    connected(false);
+    closePort(port);
+  }
+  async function listen(session) {
     const feed = Wire.stream(
       (bytes) => packet(bytes, "接收"),
       (msg) => log("接收错误", [msg], true),
     );
     try {
-      reader = port.readable.getReader();
-      while (serial === port) {
-        const { done, value } = await reader.read();
-        if (done) break;
+      while (serial === session) {
+        const { done, value } = await session.reader.read();
+        if (done || serial !== session) break;
         feed(value);
       }
     } catch (e) {
-      log("串口中断", [e.message], true);
+      if (serial === session) log("串口中断", [e.message], true);
     } finally {
-      reader?.releaseLock();
-      reader = null;
-      if (serial === port) {
-        changingPort = true;
-        serial = null;
-        if (pending) finish("连接中断，命令结果未知", true);
-        syncSend();
-        try {
-          await writing;
-        } catch {
-          /* 发送端记录写入错误。 */
-        }
-        try {
-          await port.close();
-        } catch {
-          /* 设备拔除后端口可能已经关闭。 */
-        }
-        changingPort = false;
-        connected(false);
-      }
+      if (serial === session) disconnect("连接中断，命令结果未知");
     }
   }
   function connected(state) {
@@ -519,32 +512,23 @@
     syncSend();
   }
   $("connect").onclick = async () => {
-    if (changingPort || writing) return;
+    if (changingPort) return;
+    if (serial) return disconnect("已断开串口，命令结果未知");
     changingPort = true;
     syncSend();
     try {
-      if (serial) {
-        const port = serial;
-        serial = null;
-        if (pending) finish("已断开串口，命令结果未知", true);
-        try {
-          await reader?.cancel();
-        } finally {
-          await reading;
-          await port.close();
-        }
-      } else {
-        const baudRate = $("baud").valueAsNumber;
-        if (!Number.isInteger(baudRate) || baudRate < 1) throw Error("请填写有效波特率");
-        const port = await navigator.serial.requestPort();
-        await port.open({ baudRate });
-        if (!port.readable || !port.writable) {
-          await port.close();
-          throw Error("串口无法读写");
-        }
-        serial = port;
-        reading = listen(port);
+      const baudRate = $("baud").valueAsNumber;
+      if (!Number.isInteger(baudRate) || baudRate < 1) throw Error("请填写有效波特率");
+      const port = await navigator.serial.requestPort();
+      await port.open({ baudRate });
+      try {
+        if (!port.readable || !port.writable) throw Error("串口无法读写");
+        serial = { port, reader: port.readable.getReader(), cancelWrite: null };
+      } catch (e) {
+        closePort(port);
+        throw e;
       }
+      listen(serial);
     } catch (e) {
       if (e.name !== "NotFoundError") log("串口错误", [e.message], true);
     } finally {
@@ -554,7 +538,8 @@
   };
 
   $("transmit").onclick = async () => {
-    if (changingPort || writing || !preview || !serial?.writable || pending) return;
+    if (!canTransmit()) return;
+    const session = serial;
     const { bytes, request, target } = preview;
     const timeout = project.sides[target === "a" ? "b" : "a"].timeout;
     const action = { request, timer: null };
@@ -562,24 +547,39 @@
     resetCommand();
     syncSend();
     $("request").value = request === 0xffffffff ? 1 : request + 1;
-    $("ack").textContent = "等待 ACK #" + request;
+    $("ack").textContent = "正在写入 #" + request;
     $("ack").className = "";
-    let writer;
+    let writer, writeTimer;
     try {
-      writer = serial.writable.getWriter();
-      writing = writer.write(bytes);
-      syncSend();
-      await writing;
+      writer = session.port.writable.getWriter();
+      const cancelled = new Promise((resolve) => {
+        session.cancelWrite = () => {
+          writer.abort().catch(() => {});
+          writer.releaseLock();
+          writer = null;
+          resolve();
+        };
+      });
+      writeTimer = setTimeout(() => {
+        if (serial !== session) return;
+        log("写入超时", ["已断开串口"], true);
+        disconnect("写入超时，命令结果未知");
+      }, timeout);
+      await Promise.race([writer.write(bytes), cancelled]);
+      if (serial !== session) return;
       packet(bytes, "发送");
       if (pending === action) {
+        $("ack").textContent = "等待 ACK #" + request;
         action.timer = setTimeout(() => finish("ACK 超时，执行结果未知", true), timeout);
       }
     } catch (e) {
+      if (serial !== session) return;
       if (pending === action) finish("写入失败，执行结果未知", true);
       log("发送错误", [e.message], true);
     } finally {
+      clearTimeout(writeTimer);
       writer?.releaseLock();
-      writing = null;
+      session.cancelWrite = null;
       syncSend();
     }
   };

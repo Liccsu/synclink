@@ -96,7 +96,7 @@ typedef struct {
 #define SYNCLINK_DEFINE_PUBLISHER(name, tx) SYNCLINK_DEFINE_DATA(name, tx, 0)
 #define SYNCLINK_DEFINE_SUBSCRIBER(name, rx) SYNCLINK_DEFINE_DATA(name, 0, rx)
 #define SYNCLINK_DEFINE_SMALL(name)                                                           \
-    SYNCLINK_DEFINE_CUSTOM(name, 64, 64, 16, (SYNCLINK_MAX_PENDING ? 1 : 0),                  \
+    SYNCLINK_DEFINE_CUSTOM(name, 64, 64, 16, SYNCLINK_ENABLE_CMD_TX,                          \
                            (SYNCLINK_ENABLE_CMD_RX ? 4 : 0))
 
 /* 多处复用同一预算时，可在项目头文件中定义 prefix_TX 等五个具名常量。 */

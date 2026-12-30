@@ -9,7 +9,7 @@
 | 声明 | 适用场景 |
 | --- | --- |
 | `SYNCLINK_DEFINE(name)` | 默认双向通信。DATA 发送正文 128 字节，接收正文 128 字节，单值 32 字节，2 条在途命令，接收窗口 8。 |
-| `SYNCLINK_DEFINE_SMALL(name)` | 紧凑双向。收发正文各 64 字节，单值 16 字节，1 条在途命令，接收窗口 4。遵守构建时的命令开关。 |
+| `SYNCLINK_DEFINE_SMALL(name)` | 紧凑双向。收发正文各 64 字节，单值 16 字节，1 条在途命令，接收窗口 4。命令收发分别由 `SYNCLINK_ENABLE_CMD_TX` 和 `SYNCLINK_ENABLE_CMD_RX` 控制，设置 `SYNCLINK_MAX_PENDING=0` 仍保留已启用的发送槽。 |
 | `SYNCLINK_DEFINE_PUBLISHER(name, tx)` | 只发布 DATA，不预留接收区。 |
 | `SYNCLINK_DEFINE_SUBSCRIBER(name, rx)` | 只订阅 DATA，不预留发送区，使用 `synclink_listen` 即可初始化。 |
 | `SYNCLINK_DEFINE_SIZED(name, tx, rx)` | 只改收发容量，其余沿用默认值。 |
