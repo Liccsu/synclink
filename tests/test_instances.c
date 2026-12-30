@@ -27,10 +27,16 @@ static void test_independent_capacity(test_ctx_t *ctx)
     };
     port_t a = {0}, b = {0};
     synclink_config_t cfg = {SYNCLINK_FIELDS(fields), .write = capture_write, .user = &a};
-    CHECK_EQ_INT(ctx, synclink_init(&small, &cfg), 0);
+    /* 一个定长字段都装不下时在配置期拒绝。小链路只开放第一个字段。 */
+    CHECK_EQ_INT(ctx, synclink_init(&small, &cfg), SYNCLINK_ERR_OVERFLOW);
+    const uint8_t allowed[] = {[1] = SYNCLINK_PUBLISH | SYNCLINK_SUBSCRIBE};
+    synclink_config_t basic = cfg;
+    basic.access = allowed;
+    basic.access_count = SYNCLINK_COUNT_OF(allowed);
+    CHECK_EQ_INT(ctx, synclink_init(&small, &basic), 0);
     cfg.user = &b;
     CHECK_EQ_INT(ctx, synclink_init(&large, &cfg), 0);
-    CHECK_EQ_INT(ctx, synclink_send_all(&small), SYNCLINK_ERR_OVERFLOW);
+    CHECK_EQ_INT(ctx, synclink_send_field(&small, 2), SYNCLINK_ERR_ACCESS);
     CHECK_EQ_INT(ctx, a.writes, 0);
     CHECK_EQ_INT(ctx, synclink_send_field(&small, 1), 0);
     CHECK_EQ_INT(ctx, synclink_send_all(&large), 0);
@@ -234,7 +240,7 @@ typedef struct {
     uint8_t id, value;
 } item_t;
 
-static bool allowed(void *user, const synclink_command_t *cmd)
+static bool allowed(void *user, const synclink_value_t *cmd)
 {
     (void)user;
     return cmd->value.u8 < 200;

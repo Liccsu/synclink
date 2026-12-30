@@ -147,6 +147,33 @@ static void test_recovery(test_ctx_t *ctx)
     }
 }
 
+/* 任意两处分割，三帧共享定界符。中间的坏帧不应影响两侧的正确帧。 */
+static void test_split_stream(test_ctx_t *ctx)
+{
+    enum { stride = sizeof(packet) - 1 };
+    uint8_t stream[3 * stride + 1];
+    for (size_t i = 0; i < 3; ++i) {
+        memcpy(stream + i * stride, packet, sizeof(packet));
+    }
+    stream[stride + 5] ^= 1;
+    for (size_t a = 0; a <= sizeof(stream); ++a) {
+        for (size_t b = a; b <= sizeof(stream); ++b) {
+            synclink_decoder_t dec = {0};
+            capture_t c = {0};
+            const size_t offsets[] = {0, a, b, sizeof(stream)};
+            unsigned errors = 0;
+            for (size_t j = 0; j < 3; ++j) {
+                int rc = synclink_decoder_feed(&dec, stream + offsets[j],
+                                               offsets[j + 1] - offsets[j], capture, &c);
+                CHECK(ctx, !rc || rc == SYNCLINK_ERR_CRC);
+                if (rc) ++errors;
+            }
+            CHECK(ctx, errors == 1 && c.count == 2 && !dec.state.used);
+            CHECK(ctx, c.len == sizeof(body) && !memcmp(c.body, body, c.len));
+        }
+    }
+}
+
 static void test_invalid_args(test_ctx_t *ctx)
 {
     uint8_t out[12] = {0};
@@ -169,5 +196,6 @@ void run_codec_tests(test_ctx_t *ctx)
     RUN_TEST(ctx, test_wire_vector);
     RUN_TEST(ctx, test_cobs_boundaries);
     RUN_TEST(ctx, test_recovery);
+    RUN_TEST(ctx, test_split_stream);
     RUN_TEST(ctx, test_invalid_args);
 }

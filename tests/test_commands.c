@@ -11,7 +11,7 @@ typedef struct {
     synclink_field_t fields[5];
 } pair_t;
 
-static bool validate(void *user, const synclink_command_t *cmd)
+static bool validate(void *user, const synclink_value_t *cmd)
 {
     port_t *port = user;
     ++port->validations;
@@ -56,7 +56,7 @@ static void setup(test_ctx_t *ctx, pair_t *p, uint32_t first)
     setup_with_client(ctx, p, first, &client);
 }
 
-static void roundtrip(test_ctx_t *ctx, pair_t *p, synclink_command_t cmd, int status)
+static void roundtrip(test_ctx_t *ctx, pair_t *p, synclink_value_t cmd, int status)
 {
     uint32_t request = 0;
     unsigned results = p->tx.results;
@@ -145,7 +145,7 @@ static void test_out_of_order(test_ctx_t *ctx)
     SYNCLINK_DEFINE_CUSTOM(client, 0, 5, 8, 3, 0);
     setup_with_client(ctx, &p, UINT32_MAX - 1, &client);
     packet_t packets[3];
-    const synclink_command_t cmds[] = {synclink_u32(4, 200), synclink_bool(2, true),
+    const synclink_value_t cmds[] = {synclink_u32(4, 200), synclink_bool(2, true),
                                        synclink_u32(4, 400)};
     const uint32_t requests[] = {UINT32_MAX - 1, UINT32_MAX, 1};
     for (size_t i = 0; i < 3; ++i) {
@@ -218,7 +218,7 @@ static void test_invalid_commands(test_ctx_t *ctx)
     pair_t p;
     setup(ctx, &p, 1);
     CHECK_EQ_INT(ctx, synclink_send_field(p.client, 1), SYNCLINK_ERR_NOT_FOUND);
-    synclink_command_t cmd = synclink_bytes(6, p.bytes, SIZE_MAX);
+    synclink_value_t cmd = synclink_bytes(6, p.bytes, SIZE_MAX);
     CHECK_EQ_INT(ctx, synclink_send_command(p.client, cmd, NULL), SYNCLINK_ERR_RANGE);
     cmd = synclink_bool(2, true);
     cmd.value.boolean = 2;

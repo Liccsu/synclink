@@ -23,6 +23,19 @@ const char *synclink_strerror(int status)
     case SYNCLINK_ERR_DISABLED:  return "feature disabled for this link or build";
     case SYNCLINK_ERR_BUSY:      return "operation already in progress";
     case SYNCLINK_ERR_DUP_LINK:  return "duplicate link";
+    case SYNCLINK_ERR_CONFLICT:  return "publishers bind different variables to this ID";
     default:                     return "unknown status";
     }
 }
+
+#if SYNCLINK_ENABLE_DIAGNOSTICS
+const char *synclink_check_name(synclink_check_t item)
+{
+    static const char *const names[] = {
+        "OK", "configuration", "field", "access", "write", "now_ms",
+        "TX payload", "RX payload", "value storage", "command sender",
+        "command receiver", "ack_timeout_ms", "max_attempts", "peer_window"
+    };
+    return (unsigned)item < SYNCLINK_COUNT_OF(names) ? names[item] : "unknown check";
+}
+#endif

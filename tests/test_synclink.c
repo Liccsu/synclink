@@ -41,7 +41,7 @@ static void test_config(test_ctx_t *ctx)
     CHECK_EQ_INT(ctx, synclink_init(&sl, &cfg), SYNCLINK_ERR_RANGE);
     cfg.field_count = 257;
     CHECK_EQ_INT(ctx, synclink_init(&sl, &cfg), SYNCLINK_ERR_ARGUMENT);
-    for (int error = SYNCLINK_ERR_DUP_LINK; error <= SYNCLINK_OK; ++error) {
+    for (int error = SYNCLINK_ERR_CONFLICT; error <= SYNCLINK_OK; ++error) {
         CHECK(ctx, strcmp(synclink_strerror(error), synclink_strerror(1)) != 0);
     }
 }

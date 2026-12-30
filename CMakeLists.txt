@@ -2,13 +2,18 @@ cmake_minimum_required(VERSION 3.10)
 
 set(SYNCLINK_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/synclink.c
+    ${CMAKE_CURRENT_LIST_DIR}/src/synclink_init.c
+    ${CMAKE_CURRENT_LIST_DIR}/src/synclink_value.c
+    ${CMAKE_CURRENT_LIST_DIR}/src/synclink_assign.c
+    ${CMAKE_CURRENT_LIST_DIR}/src/synclink_batch.c
     ${CMAKE_CURRENT_LIST_DIR}/src/synclink_command.c
     ${CMAKE_CURRENT_LIST_DIR}/src/synclink_codec.c
     ${CMAKE_CURRENT_LIST_DIR}/src/synclink_crc.c
     ${CMAKE_CURRENT_LIST_DIR}/src/synclink_status.c
 )
 
-project(synclink VERSION 3.0.0 LANGUAGES C)
+project(synclink VERSION 4.0.0 LANGUAGES C)
+option(SYNCLINK_BUILD_DIAGNOSTICS "Include detailed configuration reports" ON)
 option(SYNCLINK_BUILD_MANAGER "Include the optional multi-link manager" ON)
 if(SYNCLINK_BUILD_MANAGER)
     list(APPEND SYNCLINK_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/synclink_manager.c)
@@ -27,6 +32,12 @@ endfunction()
 add_library(synclink STATIC ${SYNCLINK_SOURCES})
 add_library(synclink::synclink ALIAS synclink)
 target_compile_features(synclink PUBLIC c_std_99)
+if(NOT SYNCLINK_BUILD_DIAGNOSTICS)
+    target_compile_definitions(synclink PUBLIC SYNCLINK_ENABLE_DIAGNOSTICS=0)
+endif()
+if(NOT SYNCLINK_BUILD_MANAGER)
+    target_compile_definitions(synclink PUBLIC SYNCLINK_ENABLE_MANAGER=0)
+endif()
 target_include_directories(synclink PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>

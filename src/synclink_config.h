@@ -2,6 +2,22 @@
 #ifndef SYNCLINK_CONFIG_H
 #define SYNCLINK_CONFIG_H
 
+/* 关闭时，核心无需为管理层保留接收入口。所有编译单元必须采用相同配置。 */
+#ifndef SYNCLINK_ENABLE_MANAGER
+#define SYNCLINK_ENABLE_MANAGER 1
+#endif
+#if SYNCLINK_ENABLE_MANAGER != 0 && SYNCLINK_ENABLE_MANAGER != 1
+#error "SYNCLINK_ENABLE_MANAGER must be 0 or 1"
+#endif
+
+/* 可移除详细报告。初始化始终执行同样的合法性检查。 */
+#ifndef SYNCLINK_ENABLE_DIAGNOSTICS
+#define SYNCLINK_ENABLE_DIAGNOSTICS 1
+#endif
+#if SYNCLINK_ENABLE_DIAGNOSTICS != 0 && SYNCLINK_ENABLE_DIAGNOSTICS != 1
+#error "SYNCLINK_ENABLE_DIAGNOSTICS must be 0 or 1"
+#endif
+
 /* DATA 发送、所有帧接收的正文上限。CMD/ACK 使用独立的发送缓冲。 */
 #ifndef SYNCLINK_TX_PAYLOAD_SIZE
 #define SYNCLINK_TX_PAYLOAD_SIZE 128

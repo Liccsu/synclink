@@ -4,12 +4,13 @@
 
 ## 主机回环
 
-在仓库根目录构建。下面三个示例都能在主机上运行，无需连接外设。
+在仓库根目录构建。下面四个示例都能在主机上运行，无需连接外设。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ./build/quickstart
+./build/batch
 ./build/demo_loopback
 ./build/multi_link
 ```
@@ -18,13 +19,14 @@ cmake --build build --parallel
 
 | 程序 | 可以观察的行为 |
 | --- | --- |
-| [quickstart](quickstart.c) | 默认实例同步一个整数，输出 `value = 3000`。 |
+| [quickstart](quickstart.c) | 用共享字段声明同步一个整数，输出 `value = 3000`。 |
+| [batch](batch.c) | 单链路在一轮内连续更新两个字段，只发一帧。连续刷新空批次不会重复发送。 |
 | [demo_loopback](demo_loopback.c) | GD32 与 ESP32-S3 共用[离心机字段表](centrifuge.h)。模拟丢失首次 ACK、重发同一命令、拒绝越界设置和回读同步。 |
 | [multi_link](multi_link.c) | 一条单向链路只发布读数，另一条双向链路还接收设置命令。演示合并变更、按权限发布和离线监测。 |
 
 ## 两个串口或不同类型的物理链路
 
-替换 [multi_link.c](multi_link.c) 中的 `enqueue` 即可接入实际驱动。可以给每个串口一个独立的队列，在 `user` 中传入对应句柄。也可以为 UART 和 USB CDC 分别提供写回调。每个接收队列只向相应的 `peers[i]` 投递，保留任意分片和字节 0。
+替换 [multi_link.c](multi_link.c) 中的 `enqueue` 即可接入实际驱动。可以给每个串口一个独立的队列，在 `user` 中传入对应句柄。也可以为 UART 和 USB CDC 分别提供写回调。每个接收队列只调用对应实例的 `synclink_feed(&link, data, len)`，保留任意分片和字节 0。
 
 ## ESP-IDF 组件
 

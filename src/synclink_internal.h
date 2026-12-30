@@ -10,12 +10,19 @@ static inline bool sl_ready(const synclink_t *sl)
     return sl && sl->state.initialized;
 }
 
-static inline uint8_t sl_access(const synclink_config_t *cfg, const synclink_field_t *field)
+static inline uint8_t sl_permission(const uint8_t *access, size_t count, const synclink_field_t *f)
 {
-    if (!cfg->access) {
-        return field->access;
-    }
-    return field->id < cfg->access_count ? cfg->access[field->id] : 0;
+    return !access ? f->access : (f->id < count ? access[f->id] : 0);
+}
+
+static inline uint8_t sl_access(const synclink_binding_t *cfg, const synclink_field_t *field)
+{
+    return sl_permission(cfg->access, cfg->access_count, field);
+}
+
+static inline bool sl_busy(const synclink_t *sl)
+{
+    return sl->state.decoder.active || sl->state.polling || sl->state.sending;
 }
 
 static inline bool sl_bit(const uint8_t *bits, uint8_t id)
@@ -44,30 +51,29 @@ int sl_read_tlv(sl_tlv_t *tlv, const uint8_t *body, size_t remaining);
 void sl_write_tlv(uint8_t *out, const sl_tlv_t *tlv);
 uint8_t sl_width(synclink_dtype_t type);
 const synclink_field_t *sl_find(const synclink_t *sl, uint8_t id, size_t hint);
+int sl_value_tlv(const synclink_value_t *value, uint8_t limit, sl_tlv_t *tlv);
+/* 成功返回值的有效字节数。changed 可为 NULL。 */
+int sl_assign(const synclink_field_t *field, size_t capacity, const synclink_value_t *value,
+              bool *changed);
 int sl_validate(const synclink_field_t *field, const sl_tlv_t *tlv);
+/* 两段存储不重叠。常量长度让编译器按目标的对齐规则展开标量复制。 */
+static inline void sl_copy_bytes(void *dst, const sl_tlv_t *tlv)
+{
+    switch (tlv->len) {
+    case 1: *(uint8_t *)dst = *tlv->data; break;
+    case 2: memcpy(dst, tlv->data, 2); break;
+    case 4: memcpy(dst, tlv->data, 4); break;
+    case 8: memcpy(dst, tlv->data, 8); break;
+    default: if (tlv->len) memcpy(dst, tlv->data, tlv->len); break;
+    }
+}
+
 void sl_copy_value(void *dst, const sl_tlv_t *tlv);
 void sl_apply(synclink_t *sl, const synclink_field_t *field, const sl_tlv_t *tlv);
 int sl_write(synclink_t *sl, const uint8_t *frame, size_t len);
 int sl_append(uint8_t *out, size_t available, const synclink_field_t *field);
 int sl_send_data(synclink_t *sl, size_t used);
 int sl_dispatch(void *user, synclink_frame_type_t type, const uint8_t *body, size_t len);
-
-static inline int sl_feed(synclink_t *sl, const uint8_t *data, size_t len,
-                          synclink_frame_cb callback, void *user)
-{
-    if (!sl_ready(sl) || (!data && len)) {
-        return SYNCLINK_ERR_ARGUMENT;
-    }
-    if (!sl->storage->rx_size) {
-        return SYNCLINK_ERR_DISABLED;
-    }
-    if (len == 1 && sl_push_byte(&sl->state.decoder, sl->storage->rx,
-                                 sl->storage->rx_capacity, *data)) {
-        return SYNCLINK_OK;
-    }
-    return sl_decode(&sl->state.decoder, sl->storage->rx, sl->storage->rx_size,
-                     data, len, callback, user);
-}
 
 #if SYNCLINK_ENABLE_CMD_RX
 int sl_handle_cmd(synclink_t *sl, const uint8_t *body, size_t len);

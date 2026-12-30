@@ -35,6 +35,15 @@ jobs:
           ctest --test-dir core --output-on-failure
           cmake --install core --prefix core-dist
           test ! -e core-dist/include/synclink_manager.h
+      - name: Check single-link batching without diagnostics or manager
+        run: |
+          cmake -S . -B slim -DSYNCLINK_BUILD_MANAGER=OFF -DSYNCLINK_BUILD_DIAGNOSTICS=OFF
+          cmake --build slim --parallel
+          ctest --test-dir slim --output-on-failure
+          cmake --install slim --prefix slim-dist
+          cmake -S tests/consumer -B slim-consumer -DCMAKE_PREFIX_PATH="$PWD/slim-dist"
+          cmake --build slim-consumer
+          ctest --test-dir slim-consumer --output-on-failure
       - name: Data only with a small buffer
         run: |
           cmake -S . -B data -DSYNCLINK_BUILD_MANAGER=OFF \
@@ -42,6 +51,26 @@ jobs:
             -DSYNCLINK_TX_PAYLOAD_SIZE=32 -DSYNCLINK_RX_PAYLOAD_SIZE=32
           cmake --build data --parallel
           ctest --test-dir data --output-on-failure
+
+  usability:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Compile documentation and reject invalid declarations
+        run: |
+          for cc in gcc clang; do
+            CC="$cc" python3 tests/docs.py
+            CC="$cc" sh tests/compile-fail.sh
+            CC="$cc" sh tests/abi.sh
+            CC="$cc" node tests/studio.cjs
+          done
+      - name: Studio UI and Web Serial mock
+        run: |
+          npm install --prefix "$RUNNER_TEMP/studio" --no-audit --no-fund --ignore-scripts jsdom@26.1.0
+          NODE_PATH="$RUNNER_TEMP/studio/node_modules" node tests/studio-ui.cjs
 
   sanitize:
     runs-on: ubuntu-latest
@@ -82,5 +111,5 @@ jobs:
         run: |
           arm-none-eabi-gcc -std=c99 -march=armv7e-m -mthumb -Os -fstack-usage \
             -Wall -Wextra -Wpedantic -Werror -isystem /usr/include/newlib -Isrc \
-            -c src/*.c examples/quickstart.c examples/multi_link.c
+            -c src/*.c examples/quickstart.c examples/batch.c examples/multi_link.c
           arm-none-eabi-size -t synclink*.o

@@ -55,7 +55,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     SYNCLINK_DEFINE_DATA(d, 0, 9);
     synclink_peer_t peers[] = {{.link = &a}, {.link = &b}};
     path_t paths[] = {{.remote = &c, .allowed = data[0]}, {.remote = &d, .allowed = data[1]}};
-    synclink_manager_t manager;
+    synclink_manager_t manager = {0};
     uint8_t values[8] = {0}, access[2][8];
     synclink_field_t tx[8], rx[2][8];
     for (uint8_t id = 0; id < 8; ++id) {
@@ -83,8 +83,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         unsigned op = (byte >> 3) & 3u;
         bool found = ((paths[0].allowed | paths[1].allowed) & bit) != 0;
         if (!op) {
-            ++values[id];
-            int rc = synclink_mark_changed(&manager, id);
+            int rc;
+            if (byte & 32u) {
+                uint8_t next = (uint8_t)(values[id] + 1u);
+                rc = synclink_set_value(&manager, synclink_u8(id, next));
+                if (found && values[id] != next) abort();
+            } else {
+                ++values[id];
+                rc = synclink_mark_changed(&manager, id);
+            }
             if (rc != (found ? SYNCLINK_OK : SYNCLINK_ERR_NOT_FOUND)) abort();
             for (size_t j = 0; j < 2; ++j) paths[j].queued |= paths[j].allowed & bit;
             continue;
@@ -106,5 +113,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         if (rc != expected) abort();
     }
     if (paths[0].queued || paths[1].queued) abort();
+    if (synclink_manager_deinit(&manager)) abort();
     return 0;
 }

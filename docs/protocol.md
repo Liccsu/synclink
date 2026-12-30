@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [移植与排错](porting.md)
 
-SyncLink 3 使用第 2 版线上协议。库的主版本由 `SYNCLINK_VERSION_MAJOR` 标识，帧版本由 `SYNCLINK_PROTOCOL_VERSION` 标识。
+SyncLink 4 使用第 2 版线上协议。库的主版本由 `SYNCLINK_VERSION_MAJOR` 标识，帧版本由 `SYNCLINK_PROTOCOL_VERSION` 标识。
 
 本协议用于一对一字节流。所有多字节数值均为小端。每条链路的两个方向可以独立发布数据和发起命令。
 

@@ -9,6 +9,7 @@ function(synclink_example target)
 endfunction()
 
 synclink_example(quickstart quickstart.c)
+synclink_example(batch batch.c)
 if(NOT SYNCLINK_CUSTOM_CONFIG)
     synclink_example(demo_loopback demo_loopback.c example_gd32.c example_esp32.c)
     if(SYNCLINK_BUILD_MANAGER)

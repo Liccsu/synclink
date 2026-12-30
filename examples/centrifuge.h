@@ -2,24 +2,28 @@
 #ifndef CENTRIFUGE_H
 #define CENTRIFUGE_H
 
-#include "synclink.h"
+#include "synclink_schema.h"
 
-enum { FIELD_RPM = 1, FIELD_TEMP, FIELD_RUNNING, FIELD_TARGET_RPM, FIELD_MODEL };
+SL_FIELD(FIELD_RPM,        1, U32);
+SL_FIELD(FIELD_TEMP,       2, F32);
+SL_FIELD(FIELD_RUNNING,    3, BOOL);
+SL_FIELD(FIELD_TARGET_RPM, 4, U32);
+SL_STRING(FIELD_MODEL,     5, 24);
 
 typedef struct {
-    uint32_t rpm;
-    float temperature;
-    uint8_t running;
-    uint32_t target_rpm;
-    char model[24];
+    FIELD_RPM_t rpm;
+    FIELD_TEMP_t temperature;
+    FIELD_RUNNING_t running;
+    FIELD_TARGET_RPM_t target_rpm;
+    FIELD_MODEL_t model;
 } centrifuge_t;
 
-#define CENTRIFUGE_FIELDS(state, telemetry, target) {                           \
-    SYNCLINK_FIELD(FIELD_RPM,        SYNCLINK_U32,    (state).rpm, telemetry),  \
-    SYNCLINK_FIELD(FIELD_TEMP,       SYNCLINK_F32,    (state).temperature, telemetry), \
-    SYNCLINK_FIELD(FIELD_RUNNING,    SYNCLINK_BOOL,   (state).running, telemetry), \
-    SYNCLINK_FIELD(FIELD_TARGET_RPM, SYNCLINK_U32,    (state).target_rpm, target), \
-    SYNCLINK_FIELD(FIELD_MODEL,      SYNCLINK_STRING, (state).model, telemetry)  \
+#define CENTRIFUGE_FIELDS(state, telemetry, target) {                \
+    SL_BIND(FIELD_RPM,        (state).rpm, telemetry),                \
+    SL_BIND(FIELD_TEMP,       (state).temperature, telemetry),        \
+    SL_BIND(FIELD_RUNNING,    (state).running, telemetry),            \
+    SL_BIND(FIELD_TARGET_RPM, (state).target_rpm, target),            \
+    SL_BIND(FIELD_MODEL,      (state).model, telemetry)               \
 }
 
 extern centrifuge_t gd32_state;

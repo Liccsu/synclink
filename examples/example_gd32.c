@@ -6,7 +6,7 @@ centrifuge_t gd32_state = {.model = "EBA-200"};
 static const synclink_field_t fields[] =
     CENTRIFUGE_FIELDS(gd32_state, SYNCLINK_PUBLISH, SYNCLINK_PUBLISH | SYNCLINK_WRITABLE);
 
-static bool accept_target(void *user, const synclink_command_t *cmd)
+static bool accept_target(void *user, const synclink_value_t *cmd)
 {
     (void)user;
     /* 仅示范业务校验。实际设备还须由本机控制器检查联锁、工作模式等条件。 */

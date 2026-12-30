@@ -1,7 +1,15 @@
-/* 最小回环：一个发布者，一个只读镜像，无需时钟或硬件驱动。 */
-#include "synclink.h"
+/* 一个发布端和一个接收端，直接回环。C99 可用，无需时钟或管理层。 */
+#include "synclink_schema.h"
 #include <inttypes.h>
 #include <stdio.h>
+
+SL_FIELD(LEVEL, 1, U32);
+
+SYNCLINK_DEFINE_PUBLISHER(sender, 6);
+SYNCLINK_DEFINE_SUBSCRIBER(receiver, 6);
+static LEVEL_t value, mirror;
+static const synclink_field_t tx[] = {SL_BIND(LEVEL, value, SYNCLINK_PUBLISH)};
+static const synclink_field_t rx[] = {SL_BIND(LEVEL, mirror, SYNCLINK_SUBSCRIBE)};
 
 static size_t loopback(void *peer, const uint8_t *data, size_t len)
 {
@@ -10,27 +18,13 @@ static size_t loopback(void *peer, const uint8_t *data, size_t len)
 
 int main(void)
 {
-    SYNCLINK_DEFINE(sender);
-    SYNCLINK_DEFINE(receiver);
-    static uint32_t value = 3000, mirror;
-    static const synclink_field_t tx[] = {
-        SYNCLINK_FIELD(1, SYNCLINK_U32, value, SYNCLINK_PUBLISH)
-    };
-    static const synclink_field_t rx[] = {
-        SYNCLINK_FIELD(1, SYNCLINK_U32, mirror, SYNCLINK_SUBSCRIBE)
-    };
-    synclink_config_t publisher = {
-        SYNCLINK_FIELDS(tx), .write = loopback, .user = &receiver
-    };
-    synclink_config_t subscriber = {SYNCLINK_FIELDS(rx)};
-
-    int rc = synclink_init(&receiver, &subscriber);
-    if (!rc) rc = synclink_init(&sender, &publisher);
-    if (!rc) rc = synclink_send_all(&sender);
+    int rc = synclink_listen(&receiver, rx);
+    if (!rc) rc = synclink_open(&sender, tx, loopback, &receiver);
+    if (!rc) rc = synclink_send(&sender, LEVEL, 3000);
     if (rc) {
         fprintf(stderr, "%s\n", synclink_strerror(rc));
         return 1;
     }
     printf("value = %" PRIu32 "\n", mirror);
-    return mirror == value ? 0 : 1;
+    return mirror == 3000 ? 0 : 1;
 }

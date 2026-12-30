@@ -1,116 +1,110 @@
-# SyncLink 3
+# SyncLink 4
 
-SyncLink 是一个轻量的 C99 字节流通信库，用于同步变量和发送有应答的命令。每条点对点链路独立收发，可共用一张字段表。无需堆分配、后台线程或特定硬件驱动。
+SyncLink 是一个 C99 点对点字节流通信库。两端约定字段的 ID 和类型，库负责组帧、校验、写回变量，以及需要确认时的命令重传和去重。每条链路独立运行，无堆分配、后台线程或硬件驱动依赖。
 
-- **只有一个对端**时，用一行 `SYNCLINK_DEFINE(link)` 声明实例，按默认值运行。
-- **有多个对端**时，每条物理链路各用一个实例。可选的管理层能代为发布、合并变更、轮询重传和监测在线状态。
-- **内存或时延有特别要求**时，只调整对应实例的容量或重传策略。已有实例的缓冲大小不受影响。
+[最小回环](examples/quickstart.c) · [字段与批处理](docs/fields.md) · [多链路](docs/multi-link.md) · [接入与排错](docs/porting.md) · [内存与性能](docs/performance.md) · [协议](docs/protocol.md) · [离线工具](tools/studio/README.md)
 
-[最小回环](examples/quickstart.c) · [多链路示例](examples/multi_link.c) · [平台接入示例](examples/README.md) · [多链路指南](docs/multi-link.md) · [接入与排错](docs/porting.md) · [协议](docs/protocol.md) · [内存与性能](docs/performance.md)
+## 先试一次
 
-## 先运行示例
-
-只需 C 编译器。成功时输出 `value = 3000`。
+在仓库根目录编译运行。回环示例把一个整数从发布端传到订阅端，成功时输出 `value = 3000`。
 
 ```sh
 cc -std=c99 -Os -Isrc src/*.c examples/quickstart.c -o quickstart
 ./quickstart
 ```
 
-用 CMake 跑全部示例和测试。`multi_link` 展示同一个读数发给两个对端，而阈值只对其中一个开放。
+也可以下载仓库后直接用浏览器打开 [tools/studio/index.html](tools/studio/index.html)。选择每个字段的传输方向，**SyncLink Studio** 会估算两端 RAM、检查配置并生成共享头文件和两端 C99 源码。也能离线解析十六进制帧。固件和库的构建无须安装这个工具。
 
-```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --parallel
-ctest --test-dir build --output-on-failure
-./build/multi_link
-```
+## 一条链路怎么接
 
-## 接入一条链路
+将 `src/` 加入头文件路径，编译其中的 C 文件。CMake 工程可直接使用以下两行。
 
 ```cmake
 add_subdirectory(synclink)
 target_link_libraries(my_app PRIVATE synclink::synclink)
 ```
 
-手动构建时，加入 `src/` 头文件路径及其中的 C 文件。单链路可以直接省去 `synclink_manager.c`。
-
-下面的代码允许发布字段 1 并接收字段 2。让对端用相同的 ID 和类型、相反的发布与订阅权限即可。`write` 负责把帧交给你的传输层。
+**第一步，双方共用一份字段定义**。把下面的代码保存为 `fields.h`。字段 ID 可以使用 0 到 255。
 
 ```c
-#include "synclink.h"
+#ifndef MY_FIELDS_H
+#define MY_FIELDS_H
+#include "synclink_schema.h"
 
-SYNCLINK_DEFINE(channel);
-static uint32_t local_value, remote_value;
-static const synclink_field_t fields[] = {
-    SYNCLINK_FIELD(1, SYNCLINK_U32, local_value,  SYNCLINK_PUBLISH),
-    SYNCLINK_FIELD(2, SYNCLINK_U32, remote_value, SYNCLINK_SUBSCRIBE)
-};
+SL_FIELD(LEVEL, 1, U32);
+#endif
+```
 
-int channel_init(synclink_write_fn write, void *context)
+**第二步，发布端提供写回调**。先调用 `start_sender`，成功后调用 `set_level(3000)` 就会更新本地变量并发布。写回调由应用提供，在返回前消费或复制整帧并返回实际写入的字节数。
+
+```c
+#include "fields.h"
+
+SYNCLINK_DEFINE_PUBLISHER(sender, 6);
+static LEVEL_t level;
+static const synclink_field_t fields[] = { SL_BIND(LEVEL, level, SYNCLINK_PUBLISH) };
+
+int start_sender(synclink_write_fn write, void *user)
 {
-    synclink_config_t cfg = {
-        SYNCLINK_FIELDS(fields), .write = write, .user = context
-    };
-    return synclink_init(&channel, &cfg);
+    return synclink_open(&sender, fields, write, user);
 }
 
-int publish_value(uint32_t value)
+int set_level(LEVEL_t next)
 {
-    local_value = value;
-    return synclink_send_field(&channel, 1);
+    return synclink_send(&sender, LEVEL, next);
+}
+```
+
+**第三步，订阅端把收到的字节交给库**。成功初始化后，`receive_bytes` 可以接收单字节、分片或连续多帧。通过整帧校验后，`level` 会自动更新。
+
+```c
+#include "fields.h"
+
+SYNCLINK_DEFINE_SUBSCRIBER(receiver, 6);
+static LEVEL_t level;
+static const synclink_field_t fields[] = { SL_BIND(LEVEL, level, SYNCLINK_SUBSCRIBE) };
+
+int start_receiver(void)
+{
+    return synclink_listen(&receiver, fields);
 }
 
 int receive_bytes(const uint8_t *data, size_t len)
 {
-    return synclink_feed(&channel, data, len);
+    return synclink_feed(&receiver, data, len);
 }
 ```
 
-- `write(user, data, len)` 在返回前消费或复制整帧，返回实际写入字节数。纯订阅端可以省略它。
-- `synclink_feed` 接受单字节、任意分片和连续多帧。校验通过后才写回变量。可以配置 `on_update` 接收通知。
-- `synclink_send_all` 将所有允许发布的字段合为一帧。`synclink_send_fields` 发送指定的一组字段。单帧装不下时返回 `SYNCLINK_ERR_OVERFLOW`，不会输出半帧。
-- 状态码 `SYNCLINK_OK` 表示成功。出错时可用 `synclink_strerror(rc)` 获取原因。
+这里的 6 是正文容量，包含 2 字节字段头和 4 字节整数。**不想算容量时，两端都可直接用 `SYNCLINK_DEFINE(name)`**。纯数据同步无须时钟或轮询。函数成功返回 `SYNCLINK_OK`，出错时用 `synclink_strerror(rc)` 查看原因。
 
-## 需要可靠命令时
+C11 工程还可以直接写 `SL_PUBLISH(1, level)` 或 `SL_SUBSCRIBE(1, level)`，由编译器推导类型。详见[字段声明与类型检查](docs/fields.md)。
 
-接收方把可写字段标为 `SYNCLINK_WRITABLE`，提供 `write` 以回复 ACK。业务约束放进 `accept_command`。需要校验的字段应避免同时开放 `SUBSCRIBE`，以免 DATA 直接改写它。
+## 按需增加功能
 
-发送方配置 `write`、`now_ms` 和结果回调 `on_result`。用 `synclink_send_command(&channel, synclink_u32(7, 42), NULL)` 请求对端将字段 7 设为 42，周期调用 `synclink_poll(&channel)`。只收发 DATA 或只接收命令的链路无需时钟和轮询。
+| 需求 | 推荐入口 |
+| --- | --- |
+| 两端都要收发数据 | `SYNCLINK_DEFINE_DATA(link, 64, 64)`，同一张表中分别声明发布和订阅字段 |
+| 既要传数据又要发命令 | `SYNCLINK_DEFINE(link)`，小容量可用 `SYNCLINK_DEFINE_SMALL(link)` |
+| 想知道为什么初始化失败 | [`synclink_check`](docs/porting.md#配置预检) 给出问题字段、检查项、所需值和当前值 |
+| 在一帧里同步多个字段 | `synclink_send_all` 或 `synclink_send_fields`。装不下时返回错误，整帧不发送 |
+| 高频变化只需要最终值 | [`synclink_queue` 和 `synclink_flush`](docs/fields.md#单链路合并变更) 按容量自动合帧和分帧 |
+| 需要明确的执行结果 | [`synclink_send_command` 和 `synclink_poll`](docs/fields.md#发送带应答的命令)，通过 `on_result` 收到 ACK 或超时 |
+| 连接多个对端 | 每路一个实例，按来源调用同一个 `synclink_feed`。可选[管理层](docs/multi-link.md)支持按权限分发、合并、心跳和在线监测 |
 
-默认等待 ACK 200 ms，最多发送 4 次，包含首发。想缩短等待时间只需设置 `.ack_timeout_ms = 50`。设置 `.max_attempts = 1` 可保留 ACK 并关闭重传。两项都能单独省略。
+在实测的两种 32 位目标上，示例发布端占 **56 B**，订阅端 **54 B**，收发正文各 64 B 的纯数据实例 **182 B**，紧凑双向命令实例 **267 B**，默认实例 **484 B**。这些数值包含实例和缓冲，另计业务变量、表、对齐与驱动队列。用 `synclink_ram_size(&link)` 核算当前构建，详见[容量与裁剪](docs/performance.md)。
 
-首发成功只表示帧已交给传输层。最终结果由 `on_result` 通知。**超时仍有可能已经执行**，请先回读实际状态。参见[丢失 ACK 的双端示例](examples/demo_loopback.c)和[去重边界](docs/protocol.md)。
+## 构建与测试
 
-## 按需调整容量
-
-下面各行都能独立声明一条链路。宏自带 `static`，使用整数常量分配资源。初始化和收发 API 完全相同。
-
-```c
-SYNCLINK_DEFINE(normal);                      /* 默认双向 */
-SYNCLINK_DEFINE_SIZED(bulk, 512, 256);         /* 只调整发送、接收正文容量 */
-SYNCLINK_DEFINE_DATA(output, 64, 0);           /* 单向发布，无接收和命令缓存 */
-SYNCLINK_DEFINE_CUSTOM(compact, 64, 64, 24, 1, 4); /* 单值 24、在途 1、去重 4 */
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
 ```
 
-可用 `synclink_ram_size(&normal)` 估算实例连同缓冲的 RAM 开销。在 32 位目标的测量中，默认实例及其缓冲共 484 字节。纯数据链路的收发正文各为 64 字节时共 210 字节。发送缓冲常驻，批量发送的栈开销不随容量增长。详见[内存预算与复测方法](docs/performance.md)。
-
-## 需要同时管理多条链路时
-
-只需独立通信就分别调用各实例的 `synclink_feed` 和发送函数。需要统一管理时，再包含 `synclink_manager.h` 并将已初始化的实例登记到一组 `synclink_peer_t` 中。
-
-| 操作 | 调用 |
-| --- | --- |
-| 将输入送到对应来源，更新在线状态 | `synclink_peer_feed(&peers[i], data, len)` |
-| 立即向允许发布的链路发送字段 1 | `synclink_publish(&manager, 1)` |
-| 全量发布，按每条链路的容量分帧 | `synclink_publish_all(&manager)` |
-| 值改变时标记，合并重复修改 | `synclink_mark_changed(&manager, 1)` |
-| 周期处理命令重传、待发字段、在线超时和心跳 | `synclink_process(&manager)` |
-
-管理层没有自己的线程。它管理彼此独立的字节流，不提供共享总线的寻址或仲裁。完整接法见[多链路指南](docs/multi-link.md)。
+[运行示例](examples/README.md)覆盖最小回环、单链路合并、丢失 ACK 后的重传和多链路权限隔离。更多接入方式见[手动编译、安装包与 C++ 调用](docs/porting.md)。
 
 ## 版本与许可证
 
-库 API 为 3.0。请用声明宏为实例绑定缓冲，`synclink_t` 变量本身不含数据区。线上帧格式仍为[协议第 2 版](docs/protocol.md)，双方应核对字段权限、最大帧长和命令窗口。
+库 API 为 4.0，使用 [第 2 版线上协议](docs/protocol.md)。升级时将库和调用方一起重新编译，按新版头文件接入。传输前核对双方的字段定义、权限、帧长和命令窗口。
 
 SyncLink 采用 [MIT + NO CLAUDE 许可证（MITNC-1.0）](LICENSE)。除第 2 条列明的 Anthropic 及相关主体外，使用者可在遵守许可条件的前提下使用、修改、分发和商用本项目。再分发时请保留版权声明和许可文本，并遵守第 2 条对衍生作品的限制。

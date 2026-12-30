@@ -37,9 +37,22 @@ int synclink_encode_frame(uint8_t *out, size_t capacity, synclink_frame_type_t t
     out[2] = (uint8_t)type;
     cobs_writer_t w = {out + 1, out + 3};
     uint16_t crc = synclink_crc16_byte(0xFFFFu, out[2]);
-    for (size_t i = 0; i < len; ++i) {
-        crc = synclink_crc16_byte(crc, body[i]);
-        cobs_put(&w, body[i]);
+    /* TYPE、正文和 CRC 总共不足 254 字节时，COBS 只需回填零字节的位置。 */
+    if (body == out + 3 && len < 251u) {
+        for (size_t i = 0; i < len; ++i) {
+            uint8_t byte = body[i];
+            crc = synclink_crc16_byte(crc, byte);
+            if (!byte) {
+                *w.code = (uint8_t)(w.next - w.code);
+                w.code = w.next;
+            }
+            ++w.next;
+        }
+    } else {
+        for (size_t i = 0; i < len; ++i) {
+            crc = synclink_crc16_byte(crc, body[i]);
+            cobs_put(&w, body[i]);
+        }
     }
     cobs_put(&w, (uint8_t)crc);
     cobs_put(&w, (uint8_t)(crc >> 8));
@@ -115,8 +128,15 @@ int sl_decode(synclink_decoder_state_t *dec, uint8_t *buffer, uint16_t limit,
     dec->active = true;
     int result = SYNCLINK_OK;
     while (len) {
-        if (*data == 0 && dec->used == 0) {
+        /* 分片帧在读到定界符时解码，连续分隔符无需搜索或复制。 */
+        if (!*data) {
             dec->receiving = true;
+            if (dec->used) {
+                size_t total = dec->used;
+                dec->used = 0;
+                int rc = decode_packet(buffer, buffer, total, limit, callback, user);
+                if (!result) result = rc;
+            }
             ++data;
             --len;
             continue;
@@ -129,16 +149,17 @@ int sl_decode(synclink_decoder_state_t *dec, uint8_t *buffer, uint16_t limit,
                 dec->used = 0;
                 dec->receiving = false;
                 rc = SYNCLINK_ERR_OVERFLOW;
-            } else if (end && !dec->used && n) {
+            } else if (end && !dec->used) {
                 /* 完整帧直接从调用方缓冲解码，省去分片拼接。 */
                 rc = decode_packet(buffer, data, n, limit, callback, user);
             } else {
                 memcpy(buffer + dec->used, data, n);
                 dec->used = (uint16_t)(dec->used + n);
-                if (end && dec->used) {
-                    size_t total = dec->used;
-                    dec->used = 0;
-                    rc = decode_packet(buffer, buffer, total, limit, callback, user);
+                if (end) {
+                    /* 本次追加了末段。下一轮直接处理已经找到的分隔符。 */
+                    len -= n;
+                    data = end;
+                    continue;
                 }
             }
             if (result == SYNCLINK_OK) {

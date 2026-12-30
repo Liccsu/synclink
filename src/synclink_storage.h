@@ -16,10 +16,26 @@ typedef struct {
     uint8_t id, status;
 } synclink_record_t;
 
+/* 只有实际启用了对应方向的实例才分配命令状态。 */
+typedef struct {
+    void (*on_result)(void *user, uint32_t request, uint8_t id, int status);
+    uint32_t next_request, ack_timeout_ms;
+    uint16_t max_attempts;
+    uint8_t peer_window, pending_count;
+} synclink_outbox_t;
+
+typedef struct {
+    bool (*accept_command)(void *user, const synclink_value_t *cmd);
+    uint32_t newest;
+    uint8_t history_head;
+} synclink_inbox_t;
+
 typedef struct {
     uint8_t *tx, *rx, *frames;
     synclink_pending_t *pending;
     synclink_record_t *history;
+    synclink_outbox_t *outbox;
+    synclink_inbox_t *inbox;
     uint16_t tx_size, rx_size, tx_offset, rx_capacity;
     uint8_t value_size, slots, window;
 } synclink_storage_t;
@@ -37,14 +53,14 @@ typedef struct {
 #define SYNCLINK_PRIVATE_BIND(storage_) { .storage = &(storage_) }
 #endif
 
-#define SYNCLINK_PRIVATE_LINK(name, tx, rx, value, count, win, bytes, slots, records)         \
+#define SYNCLINK_PRIVATE_LINK(name, tx, rx, value, count, win, bytes, slots, records, out, in)\
     static uint8_t name##_sl_tx[SYNCLINK_PRIVATE_LEN((unsigned long)(tx) <= 65273UL,          \
                                     (tx) ? SYNCLINK_FRAME_SIZE(tx) : 0)];                     \
     static uint8_t name##_sl_rx[SYNCLINK_PRIVATE_LEN((unsigned long)(rx) <= 65273UL,          \
                                     (rx) ? SYNCLINK_FRAME_SIZE(rx) - 2u : 0)];                \
     static const synclink_storage_t name##_sl_storage = {                                     \
-        (tx) ? name##_sl_tx : NULL, (rx) ? name##_sl_rx : NULL, bytes, slots, records,        \
-        (tx), (rx), SYNCLINK_BODY_OFFSET(tx), sizeof(name##_sl_rx),                           \
+        (tx) ? name##_sl_tx : NULL, (rx) ? name##_sl_rx : NULL, bytes, slots, records, out, in,\
+        (tx), (rx), SYNCLINK_BODY_OFFSET(tx), (rx) ? sizeof(name##_sl_rx) : 0,                \
         (value), (count), (win)                                                               \
     };                                                                                        \
     static synclink_t name = SYNCLINK_PRIVATE_BIND(name##_sl_storage)
@@ -52,6 +68,8 @@ typedef struct {
 /* 显式容量，单位为正文字节。count=0 禁用命令发送，win=0 禁用命令接收。
  * 所有参数须为整数常量。该声明已包含 static，可在文件或函数内使用。 */
 #define SYNCLINK_DEFINE_CUSTOM(name, tx, rx, value, count, win)                               \
+    static synclink_outbox_t name##_sl_outbox;                                                \
+    static synclink_inbox_t name##_sl_inbox;                                                  \
     static synclink_pending_t name##_sl_pending[SYNCLINK_PRIVATE_LEN(                         \
         (unsigned long)(count) <= 255 &&                                                      \
         (!(count) || (SYNCLINK_ENABLE_CMD_TX && (rx) >= 5)), count)];                         \
@@ -62,7 +80,8 @@ typedef struct {
         (value) >= 8 && (value) <= 255, (unsigned long)(count) * SYNCLINK_SLOT_SIZE(value))]; \
     SYNCLINK_PRIVATE_LINK(name, tx, rx, value, count, win,                                    \
         (count) ? name##_sl_frames : NULL, (count) ? name##_sl_pending : NULL,                \
-        (win) ? name##_sl_history : NULL)
+        (win) ? name##_sl_history : NULL, (count) ? &name##_sl_outbox : NULL,                 \
+        (win) ? &name##_sl_inbox : NULL)
 
 /* 常用声明。纯数据链路没有命令缓存，单值长度仅受线格式和帧容量限制。 */
 #define SYNCLINK_DEFINE(name)                                                                 \
@@ -71,6 +90,18 @@ typedef struct {
     SYNCLINK_DEFINE_CUSTOM(name, tx, rx, SYNCLINK_MAX_VALUE_SIZE, SYNCLINK_MAX_PENDING,       \
                            (SYNCLINK_ENABLE_CMD_RX ? SYNCLINK_CMD_WINDOW : 0))
 #define SYNCLINK_DEFINE_DATA(name, tx, rx)                                                    \
-    SYNCLINK_PRIVATE_LINK(name, tx, rx, 255, 0, 0, NULL, NULL, NULL)
+    SYNCLINK_PRIVATE_LINK(name, tx, rx, 255, 0, 0, NULL, NULL, NULL, NULL, NULL)
+
+/* 单向 DATA 不预留反向缓冲和命令状态。紧凑双向保留每个已启用的命令方向。 */
+#define SYNCLINK_DEFINE_PUBLISHER(name, tx) SYNCLINK_DEFINE_DATA(name, tx, 0)
+#define SYNCLINK_DEFINE_SUBSCRIBER(name, rx) SYNCLINK_DEFINE_DATA(name, 0, rx)
+#define SYNCLINK_DEFINE_SMALL(name)                                                           \
+    SYNCLINK_DEFINE_CUSTOM(name, 64, 64, 16, (SYNCLINK_MAX_PENDING ? 1 : 0),                  \
+                           (SYNCLINK_ENABLE_CMD_RX ? 4 : 0))
+
+/* 多处复用同一预算时，可在项目头文件中定义 prefix_TX 等五个具名常量。 */
+#define SYNCLINK_DEFINE_PROFILE(name, prefix)                                                 \
+    SYNCLINK_DEFINE_CUSTOM(name, prefix##_TX, prefix##_RX, prefix##_VALUE,                    \
+                           prefix##_PENDING, prefix##_WINDOW)
 
 #endif

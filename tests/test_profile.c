@@ -73,7 +73,11 @@ static void test_selected_profile(test_ctx_t *ctx)
     synclink_field_t field = SYNCLINK_FIELD(0, SYNCLINK_STRING, value,
                                               SYNCLINK_PUBLISH | SYNCLINK_SUBSCRIBE);
     synclink_config_t cfg = {.write = write_frame, .now_ms = clock_ms, .fields = &field,
-                             .field_count = 1, .on_result = on_result};
+                             .field_count = 1, .on_result = SYNCLINK_MAX_PENDING ? on_result : NULL};
+#if SYNCLINK_TX_PAYLOAD_SIZE < 2 || SYNCLINK_RX_PAYLOAD_SIZE < 2
+    CHECK_EQ_INT(ctx, synclink_init(&sl, &cfg), SYNCLINK_ERR_OVERFLOW);
+    return;
+#endif
     CHECK_EQ_INT(ctx, synclink_init(&sl, &cfg), 0);
     size_t size = SYNCLINK_MAX_VALUE_SIZE + (SYNCLINK_MAX_VALUE_SIZE >= 15 ? 3u : 2u);
     int expected = size <= SYNCLINK_TX_PAYLOAD_SIZE ? 0 : SYNCLINK_ERR_OVERFLOW;
@@ -85,10 +89,11 @@ static void test_selected_profile(test_ctx_t *ctx)
         CHECK_EQ_INT(ctx, strlen(value), SYNCLINK_MAX_VALUE_SIZE);
     }
     field.access = SYNCLINK_WRITABLE;
-#if SYNCLINK_ENABLE_CMD_RX
+#if SYNCLINK_ENABLE_CMD_RX && SYNCLINK_RX_PAYLOAD_SIZE >= 6
     CHECK_EQ_INT(ctx, synclink_init(&sl, &cfg), 0);
 #else
-    CHECK_EQ_INT(ctx, synclink_init(&sl, &cfg), SYNCLINK_ERR_DISABLED);
+    CHECK_EQ_INT(ctx, synclink_init(&sl, &cfg),
+                 SYNCLINK_ENABLE_CMD_RX ? SYNCLINK_ERR_OVERFLOW : SYNCLINK_ERR_DISABLED);
     field.access = SYNCLINK_PUBLISH;
     CHECK_EQ_INT(ctx, synclink_init(&sl, &cfg), 0);
 #endif
